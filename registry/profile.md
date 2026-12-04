@@ -10,14 +10,27 @@
 - Stated stack: Python, R, FastAPI, Next.js/React, ML and data.
 - Environments: Windows laptop (Claude Code CLI, Remote Control) and claude.ai cloud sessions.
 
-## Standing decisions
-(none yet; first audit pending)
+## Standing decisions (audit 2026-12-04; usage history insufficient, so workload fit only; see audits/2026-12-04.md)
+- superpowers, prompt-design → keep — 2026-12-04 — dev loop for the main app; Claude-setup work
+- roblox-dev → keep; project-off:<PANTHER and other non-Roblox repos> — 2026-12-04 — only Luau coverage; noise elsewhere
+- council, skilldb, pdf-viewer → watch — 2026-12-04 — cheap; settle with real usage
+- agent-protocols, engineering → replace-with:superpowers — 2026-12-04 — duplicate dev process; agent-protocols injects ~2.2K tokens each start
+- carta-cap-table, carta-investors, databricks, security-guidance, agent-memory, pixeltable → remove — 2026-12-04 — hooks act every session outside the workload
+- agentic-council, agent-army, adaptive-agent, desktop-commander, gitkraken, omniout, ai-firstify → remove — 2026-12-04 — duplicate superpowers or built-ins
+- lseg, daloopa, bigdata-com, sp-global, brightdata-plugin, nimble, airtable, figma, datarobot-agent-skills, ruflo-ai-team, airwallex-agentos → remove unless the user has the account — 2026-12-04 — account-gated
+- twilio-developer-kit, qt-development-skills, qdrant, incident-io, sanity, servicenow-sdk, docker-skills, data, finance, legal, operations, product-management, productivity, design, enterprise-search, bio-research → remove — 2026-12-04 — outside the workload
 
 ## Route-around
-(none yet)
+- skilldb:find-skills → skill-master:find-skill (installed) or discover: (catalogs) — one letter apart; misroutes when descriptions are dropped — 2026-12-04
+- pdf-viewer:fill-form, view-pdf, open, annotate, sign → anthropic-skills:pdf in the terminal CLI or any client without the MCP Apps viewer — fill_form reports success but writes nothing there — 2026-12-04
+- data:create-viz, data:data-visualization → dataviz (built-in); data:build-dashboard → the app's Streamlit UI — only if data stays on — 2026-12-04
 
 ## Watchlist
-(none yet)
+- council → remove if it fires unasked ("which option" and "should I X or Y" are trigger phrases; each run spawns 11 subagents)
+- pdf-viewer → keep only if the viewer renders where PDF work happens; else remove
+- skilldb → keep while discover: uses its catalog tools; remove if discover moves to other sources
+- Open questions for the user: vendor accounts (LSEG etc.), Cowork use of the knowledge-work suites, Docker, credential-holding repos
+- Re-audit on the laptop once the usage ledger spans 14 days or more
 
 ## Preferences
 - Recommend only. The user installs, removes and disables plugins.
