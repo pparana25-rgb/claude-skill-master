@@ -29,6 +29,13 @@
 - council → remove if it fires unasked ("which option" and "should I X or Y" are trigger phrases; each run spawns 11 subagents)
 - pdf-viewer → keep only if the viewer renders where PDF work happens; else remove
 - skilldb → keep while discover: uses its catalog tools; remove if discover moves to other sources
+- Gap candidates (proposed 2026-12-04, not installed; audits/2026-12-04.md "Candidates for the gaps"):
+  - ml4t/skills, 7 skills (ADOPT, PANTHER .claude/skills, pinned d15f42f)
+  - developing-with-streamlit meta-skill (TRIAL, PANTHER, tag 1.68.0) → keep if 2-3 sessions stop deprecated-API churn without unrequested rewrites
+  - preregistering-analysis, folder only (TRIAL, PANTHER, pinned 0374bdf) → keep if it beats the current pre-registration flow on the next test
+  - commitizen (TRIAL, PANTHER) → only if adopted as the bump/changelog/tag engine
+  - windows-ops minus allowed-tools, wifi-optimizer minus scripts (TRIAL, laptop home-IT folder) → keep if they settle a real PC or Wi-Fi problem
+  - own skills proposed (proposals/2026-12-04-own-skills.md): options-analytics, yfinance-data-layer, streamlit-threads-migrate, backtest-rigor, python-release, windows-help; waiting on the user's pick
 - Open questions for the user: vendor accounts (LSEG etc.), Cowork use of the knowledge-work suites, Docker, credential-holding repos
 - Re-audit on the laptop once the usage ledger spans 14 days or more
 
