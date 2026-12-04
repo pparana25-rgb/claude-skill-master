@@ -1648,12 +1648,21 @@ def build_parser():
     return ap
 
 
-def main(argv=None):
-    for stream in (sys.stdout, sys.stderr):
+def utf8_stdio():
+    """Read and write UTF-8 on the standard streams whatever the locale says.
+
+    On Windows a pipe defaults to the ANSI code page (usually cp1252): non-ASCII
+    skill descriptions came out as '?', and feedback notes read from stdin were
+    stored as mojibake. Claude Code reads command output as UTF-8.
+    """
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
             pass
+
+
+def main(argv=None):
     a = build_parser().parse_args(argv)
     ctx = Ctx(a.claude_home, a.project, a.state_dir)
     try:
@@ -1663,4 +1672,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    utf8_stdio()
     sys.exit(main())
