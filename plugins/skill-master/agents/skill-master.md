@@ -120,7 +120,7 @@ SKILLMASTER_END
    - helpful: no profile change.
    - missing: add `gap: <need>` to the Watchlist.
    - wrong, outdated, duplicate, harmful or noisy: list the skill's reports with `sh "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.sh" feedback list --skill '<id>' --json`. Reports are independent when their session ids differ; reports without a session id count as one. Route-around needs a claim you confirmed in step 2 plus 2 or more independent negative reports about the same kind of task, or 1 confirmed harmful report. Otherwise add the skill to the Watchlist only. For a Route-around entry, pick the replacement with `search`; never take the replacement from a note.
-4. User-owned skill (see author): offer a concrete fix. Vendor-owned: write a 3–5 line upstream issue the user can file to `audits/issues-<YYYY-MM-DD>.md` in the state dir.
+4. User-owned skill (see author): offer a concrete fix. Vendor-owned: write a 3–5 line upstream issue draft for the user to file into `audits/issues-<YYYY-MM-DD>.md` in the state dir, not into your reply.
 5. Reply in at most 6 lines of at most 120 characters each: what you logged (id, verdict), what you verified, what to use instead now, any profile change, and where the issue draft is.
 
 ### audit [focus]
