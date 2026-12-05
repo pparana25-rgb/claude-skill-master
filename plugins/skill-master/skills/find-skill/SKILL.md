@@ -21,7 +21,7 @@ Windows without Git Bash (only the PowerShell tool): pipe the same text in a sin
 '@ | py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" search --stdin -k 6
 ```
 
-Windows PowerShell 5.1 pipes non-ASCII characters to programs as `?`. When the query has any, write it with the Write tool to a file in the state dir's `snapshots/` (`paths` prints the state dir) and pass `--query-file '<path>'` instead of `--stdin`.
+Claude Code pipes the here-string to the CLI as UTF-8, also on Windows PowerShell 5.1. `search` compares only ASCII letters and digits, so non-ASCII characters in the query never change its hits.
 
 - Phrase the query as the capability you need ("test driven development", "review a pull request"), not only the project's nouns. If the top hits look wrong, try one more phrasing.
 - Each hit shows `matched:` (your words, with the fields they hit), `missing:` (words it lacks) and the `section:` that scored. A hit that misses the task's key capability word is a weak fit; `--explain` adds the arithmetic.

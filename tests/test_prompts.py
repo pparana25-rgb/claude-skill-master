@@ -805,13 +805,27 @@ class PromptCliAgreementTests(unittest.TestCase):
                     with self.subTest(file=path.name, flag=flag):
                         self.assertTrue(value.startswith("'"), value)
 
-    def test_non_ascii_text_goes_through_a_file_in_powershell(self):
-        for path, flag in ((AGENT, "--query-file"), (AGENT, "--note-file"), (FIND_SKILL, "--query-file"),
-                           (FEEDBACK_SKILL, "--note-file")):
-            with self.subTest(file=path.name, flag=flag):
-                text = norm(read(path))
-                self.assertRegex(text, r"PowerShell 5\.1[^.]*non-ASCII[^.]*`\?`")
-                self.assertIn("`%s '<path>'`" % flag, text)
+    def test_powershell_pipes_utf8_and_a_file_is_only_a_fallback_for_notes(self):
+        # Claude Code encodes text piped to a native command's stdin as UTF-8, on Windows PowerShell 5.1 too
+        # (tools reference, "Windows encoding and exit codes"); the CLI reads stdin as UTF-8 and drops a BOM.
+        for path in (AGENT, FIND_SKILL, FEEDBACK_SKILL):
+            text = norm(read(path))
+            with self.subTest(file=path.name):
+                self.assertIn("Claude Code pipes the here-string to the CLI as UTF-8, also on Windows PowerShell 5.1.",
+                              text)
+                self.assertNotRegex(text, r"(?i)pipes non-ASCII characters[^.]*as `\?`")
+                self.assertNotRegex(text, r"(?i)when (?:your text|the query|the note) has any, write it")
+        for path in (AGENT, FEEDBACK_SKILL):
+            with self.subTest(file=path.name, fallback="--note-file"):
+                self.assertRegex(norm(read(path)), r"Only if `feedback list` shows `\?` in a note[^.]*"
+                                                   r"`--note-file '<path>'` instead of `--stdin`, and delete the file "
+                                                   r"after the command")
+        for path in (AGENT, FIND_SKILL):
+            with self.subTest(file=path.name, fallback="none for search"):
+                self.assertIn("`search` compares only ASCII letters and digits", norm(read(path)))
+        # Why search needs no file: a '?' in place of a non-ASCII letter leaves its words as they were.
+        self.assertEqual(sm.tokens("No skill for caf\u00e9 menus in Z\u00fcrich"),
+                         sm.tokens("No skill for caf? menus in Z?rich"))
 
     def test_big_outputs_say_so_and_narrow_by_plugin(self):
         text = norm(read(AGENT))

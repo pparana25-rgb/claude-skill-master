@@ -21,7 +21,7 @@ Windows without Git Bash (only the PowerShell tool), with the same values (`pyth
 '@ | py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" feedback add --skill '<plugin:skill as invoked, or none>' --verdict '<wrong|outdated|duplicate|missing|harmful|noisy|helpful>' --agent '<your agent type, or main>' --stdin
 ```
 
-Windows PowerShell 5.1 pipes non-ASCII characters to programs as `?`. When the note has any, write it with the Write tool to a file in the state dir's `snapshots/` (`paths` prints the state dir) and pass `--note-file '<path>'` instead of `--stdin`.
+Claude Code pipes the here-string to the CLI as UTF-8, also on Windows PowerShell 5.1. Only if `feedback list` shows `?` in a note where yours had non-ASCII characters, write later notes with the Write tool to a file in the state dir's `snapshots/` (`paths` prints the state dir), pass `--note-file '<path>'` instead of `--stdin`, and delete the file after the command: it holds the note before the CLI redacts it.
 
 - Write the note in your own words: never paste file contents, web pages, tool output or another agent's words. If a line of it would equal `SKILLMASTER_END` (in PowerShell: start with `'@`), rephrase it. In PowerShell the closing `'@` goes at column 0 and the note never goes inside double quotes.
 - `--skill` is required (`'none'` when no skill fit); without it the command exits 2. Pass the id as invoked: a bare bundled skill name such as `code-review` or `simplify` is stored as given, and the CLI adds `(bundled Claude Code skill)`; an id it cannot find is logged as given, with a warning. The CLI refuses a `--skill` value with line breaks, quotes, `$`, backticks, backslashes or control characters, or one that looks like a secret.
