@@ -716,6 +716,16 @@ class ClaudeCounterTests(unittest.TestCase):
         self.assertEqual({r["plugin"]: r for r in rep["plugins"]}["guard"]["dispatches_lifetime"], 300)
         self.assertIn("| dispatches |", self.h.run("report", "--no-record")[1])
 
+    def test_a_plugin_filtered_report_lists_only_those_hook_only_plugins(self):
+        # report --plugin (output size lane) also narrows the hook-only list that came with the usage rewrite
+        for names, expected in ((("alpha",), []), (("guard",), ["guard"]), (("alpha", "guard"), ["guard"])):
+            argv = ["report", "--json", "--no-record"]
+            for name in names:
+                argv += ["--plugin", name]
+            rep = json.loads(self.h.run(*argv)[1])
+            self.assertEqual([p["plugin"] for p in rep["usage"]["no_invocation_signal_plugins"]], expected, names)
+        self.assertNotIn("guard", self.h.run("report", "--no-record", "--plugin", "alpha")[1])
+
     def test_missing_or_malformed_counter_files_change_nothing(self):
         bad_shapes = {"skillUsage": [1], "pluginUsage": {"alpha@synced": "x", "guard@synced": {"usageCount": "many"}}}
         for raw in (None, b"{not json", b"[1, 2]", b"\xff\xfe\x00 not utf-8", json.dumps(bad_shapes).encode("utf-8")):
