@@ -531,5 +531,71 @@ class ExplainTests(RealisticHome):
         self.assertEqual(top["why"]["missing"], ["make"], "a synonym hit covers the word it stands for")
 
 
+
+class OverlapClusterTests(Home):
+    """Overlap clusters are built around a center that every member is near (at least --threshold
+    similar), so a chain of similar pairs (A like B, B like C, ...) no longer joins skills that share
+    nothing: at 0.25 on a real install it made one cluster of 111 skills from a dozen plugins."""
+
+    def overlaps(self, threshold, *argv):
+        code, out, err = self.cli("overlaps", "--json", "--threshold", threshold, *argv)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)["clusters"]
+
+    def chain(self, n, plugin=lambda k: "p%d" % (k % 3)):
+        """Skills link0..link<n-1>: each shares three rare words with the next and none with any other."""
+        for k in range(n):
+            words = " ".join("%s%d" % (c, x) for x in (k, k + 1) for c in ("qa", "qb", "qc"))
+            root = self.home / "skills" / plugin(k)
+            wj(root / ".claude-plugin" / "plugin.json", {"name": plugin(k)})
+            w(root / "skills" / ("link%d" % k) / "SKILL.md", skill(words))
+
+    def assertNearCenter(self, clusters, threshold):
+        for c in clusters:
+            self.assertEqual(c["members"][0], c["center"])
+            self.assertEqual(set(c["similarity_to_center"]), set(c["members"][1:]))
+            self.assertTrue(all(s >= threshold for s in c["similarity_to_center"].values()), c)
+
+    def test_a_chain_of_similar_pairs_is_not_one_cluster(self):
+        self.chain(12)
+        clusters = self.overlaps(0.2)
+        self.assertTrue(clusters)
+        self.assertLessEqual(max(len(c["members"]) for c in clusters), 3, clusters)
+        self.assertNearCenter(clusters, 0.2)
+
+    def test_a_low_threshold_on_a_realistic_install(self):
+        search_fixture.install(self.home, self.project)
+        clusters = self.overlaps(0.15, "--kind", "skill")
+        self.assertLessEqual(max(len(c["members"]) for c in clusters), 10, [len(c["members"]) for c in clusters])
+        self.assertNearCenter(clusters, 0.15)
+
+    def test_every_near_duplicate_of_a_hub_is_in_its_cluster(self):
+        root = self.skills_dir("hub", skills=())
+        w(root / "skills" / "center" / "SKILL.md", skill("qa1 qb1 qc1 qa2 qb2 qc2 qa3 qb3 qc3 qa4 qb4 qc4"))
+        for k in range(1, 5):
+            w(root / "skills" / ("leaf%d" % k) / "SKILL.md", skill("qa%d qb%d qc%d zz%d" % (k, k, k, k)))
+        clusters = self.overlaps(0.1)  # leaves share no word with each other: their similarity is 0
+        self.assertEqual([(c["center"], sorted(c["members"])) for c in clusters],
+                         [("hub:center", ["hub:center", "hub:leaf1", "hub:leaf2", "hub:leaf3", "hub:leaf4"])])
+        self.assertFalse(clusters[0]["large"])
+
+    def test_a_near_duplicate_of_a_member_still_gets_a_cluster(self):
+        # link1 is the center of {link0, link1, link2}; link3 is near link2 only, so it leads its own cluster.
+        self.chain(4, plugin=lambda k: "solo" if k == 3 else "p")
+        clusters = self.overlaps(0.1, "--cross-plugin")
+        self.assertIn(("solo:link3", {"p:link2", "solo:link3"}),
+                      [(c["center"], set(c["members"])) for c in clusters])
+
+    def test_a_large_cluster_is_flagged(self):
+        root = self.skills_dir("hub", skills=())
+        w(root / "skills" / "center" / "SKILL.md", skill(" ".join("qa%d qb%d" % (k, k) for k in range(12))))
+        for k in range(12):
+            w(root / "skills" / ("leaf%d" % k) / "SKILL.md", skill("qa%d qb%d" % (k, k)))
+        clusters = self.overlaps(0.1)
+        self.assertEqual([(len(c["members"]), c["large"]) for c in clusters], [(13, True)])
+        code, out, err = self.cli("overlaps", "--threshold", "0.1")
+        self.assertIn("13 members: related more than duplicates; raise --threshold to see the closest", out)
+
+
 if __name__ == "__main__":
     unittest.main()

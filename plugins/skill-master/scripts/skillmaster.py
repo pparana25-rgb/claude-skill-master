@@ -2056,33 +2056,50 @@ def similar_pairs(items, threshold):
     return pairs
 
 
+LARGE_CLUSTER = 10  # members; past this a cluster groups related entries more than duplicates
+
+
 def overlap_clusters(items, threshold):
+    """Clusters of near-duplicates, each built around a center that every member is at least `threshold`
+    similar to. Joining every similar pair instead (single linkage) chained A like B, B like C ... into one
+    cluster of 100+ unrelated entries at low thresholds. The entry with the most near-duplicates not yet
+    in a cluster becomes the next center and takes them all. An entry left whose near-duplicates are all
+    in clusters already leads a cluster of its own with them, so every entry with a near-duplicate is in
+    a cluster with one of them. Returns (clusters, pairs)."""
     pairs = similar_pairs(items, threshold)
-    parent = list(range(len(items)))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for _, i, j in pairs:
-        parent[find(i)] = find(j)
-    members, best = defaultdict(set), defaultdict(float)
-    for s, i, j in pairs:
-        root = find(i)
-        members[root].update((i, j))
-        best[root] = max(best[root], s)
+    near = defaultdict(dict)
+    for sim, i, j in pairs:
+        near[i][j] = near[j][i] = sim
+    order = sorted(near, key=lambda k: items[k]["id"])
+    free = set(order)
+    count = {k: len(near[k]) for k in order}  # near-duplicates not yet in a cluster
+    weight = {k: sum(near[k].values()) for k in order}
+    stars = []
+    while free:
+        center = max((k for k in order if k in free), key=lambda k: (count[k], weight[k]))
+        taken = [center] + [j for j in near[center] if j in free] if count[center] else [center] + list(near[center])
+        stars.append((center, taken[1:]))
+        for k in taken:
+            if k in free:
+                free.discard(k)
+                for j, sim in near[k].items():
+                    count[j] -= 1
+                    weight[j] -= sim
     clusters = []
-    for root, idxs in members.items():
-        ids = sorted(idxs, key=lambda k: items[k]["id"])
-        top = best[root]
-        plugins = sorted({items[k].get("plugin") or items[k]["origin"] for k in ids})
+    for center, others in stars:
+        to_center = {items[j]["id"]: near[center][j] for j in others}
+        members = [center] + others
+        inner = [near[a][b] for a in members for b in members if a < b and b in near[a]]
+        plugins = sorted({items[k].get("plugin") or items[k]["origin"] for k in members})
         clusters.append({
-            "members": [items[k]["id"] for k in ids],
+            "center": items[center]["id"],
+            "members": [items[center]["id"]] + sorted(to_center, key=lambda m: (-to_center[m], m)),
+            "similarity_to_center": {m: round(x, 3) for m, x in sorted(to_center.items())},
             "plugins": plugins,
             "cross_plugin": len(plugins) > 1,
-            "max_similarity": round(top, 3),
+            "max_similarity": round(max(inner), 3),
+            "min_similarity": round(min(to_center.values()), 3),
+            "large": len(members) > LARGE_CLUSTER,
         })
     clusters.sort(key=lambda c: (-len(c["plugins"]), -c["max_similarity"], c["members"][0]))
     return clusters, [(round(s, 3), items[i]["id"], items[j]["id"]) for s, i, j in pairs]
@@ -2108,8 +2125,12 @@ def cmd_overlaps(ctx, a):
         len(clusters), a.threshold, len(items), a.kind, " (cross-plugin only)" if a.cross_plugin else ""))
     for n, c in enumerate(clusters[: a.top], 1):
         say("%2d. sim %.2f  [%s]", n, c["max_similarity"], ", ".join(c["plugins"]))
-        for m in c["members"]:
-            say("      %s", m)
+        say("      %s  (center)", c["center"])
+        for m in c["members"][1:]:
+            say("      %s  %.2f", m, c["similarity_to_center"][m])
+        if c["large"]:
+            print("      (%d members: related more than duplicates; raise --threshold to see the closest)"
+                  % len(c["members"]))
     return 0
 
 
