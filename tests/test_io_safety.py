@@ -882,6 +882,28 @@ class StateDirWriteTests(unittest.TestCase):
         self.assertEqual(sm.read_jsonl(self.fx.state / "feedback.jsonl")[0]["note"], "x?")
 
 
+class DayCountTests(unittest.TestCase):
+    """--days and --since take 1 to 36500 days. A larger count overflowed the date arithmetic with a traceback,
+    and 0 or a negative count gave an empty or future window without a word."""
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+
+    def test_day_counts_out_of_range_are_refused(self):
+        for argv in (("usage", "--days"), ("report", "--no-record", "--days"), ("feedback", "list", "--since")):
+            for bad in ("0", "-5", "36501", "1000000", "99999999999", "1" * 5000, "x"):
+                with self.subTest(argv=argv, value=bad[:12]):
+                    code, out, err = run_main(["--claude-home", self.fx.home, "--project", self.fx.project,
+                                               "--state-dir", self.fx.state] + list(argv) + [bad])
+                    self.assertEqual((code, "Traceback" in err), (2, False), err[-300:])
+                    self.assertIn("argument %s: expected a whole number of days from 1 to 36500" % argv[-1], err)
+            for good in ("1", "36500"):
+                code, out, err = run_main(["--claude-home", self.fx.home, "--project", self.fx.project,
+                                           "--state-dir", self.fx.state] + list(argv) + [good])
+                self.assertEqual(code, 0, (argv, good, err[-300:]))
+
+
 def nested(depth):
     """JSON text of `depth` nested arrays."""
     return "[" * depth + "]" * depth

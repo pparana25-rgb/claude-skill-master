@@ -3464,6 +3464,21 @@ def cmd_project_disable(ctx, a):
 
 # --------------------------------------------------------------------------- cli
 
+MAX_DAYS = 36500  # a century; a much larger count overflows the date arithmetic
+
+
+def _days(v):
+    """argparse type of --days and --since: a whole number of days from 1 to MAX_DAYS."""
+    try:
+        n = int(v)
+    except ValueError:  # also a number too long to convert (Python 3.11+)
+        n = None
+    if n is None or not 1 <= n <= MAX_DAYS:
+        raise argparse.ArgumentTypeError("expected a whole number of days from 1 to %d, got %s"
+                                         % (MAX_DAYS, one_line(v, 20)))
+    return n
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="skillmaster", description=__doc__.split("\n\n")[0])
     ap.add_argument("--claude-home", help="Claude config dir (default: $CLAUDE_CONFIG_DIR or ~/.claude)")
@@ -3501,7 +3516,7 @@ def build_parser():
     p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("usage", help="usage mined from transcripts (+ ledger)")
-    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--days", type=_days, default=30)
     p.add_argument("--top", type=int, default=30)
     p.add_argument("--no-record", action="store_true", help="do not append new events to the ledger")
     p.add_argument("--json", action="store_true")
@@ -3517,7 +3532,7 @@ def build_parser():
     p.add_argument("--note-file", metavar="PATH", help="add: read the note from this UTF-8 file (no shell quoting)")
     p.add_argument("--agent", default="")
     p.add_argument("--task", default="")
-    p.add_argument("--since", type=int, help="only the last N days")
+    p.add_argument("--since", type=_days, help="only the last N days")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_feedback)
 
@@ -3530,7 +3545,7 @@ def build_parser():
     p.set_defaults(func=cmd_overlaps)
 
     p = sub.add_parser("report", help="per-plugin audit table")
-    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--days", type=_days, default=30)
     p.add_argument("--threshold", type=float, default=0.40)
     p.add_argument("--no-record", action="store_true")
     p.add_argument("--save", action="store_true", help="write snapshots/report-<date>.json to the state dir")
