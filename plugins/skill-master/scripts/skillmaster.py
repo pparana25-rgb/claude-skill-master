@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -342,18 +343,46 @@ def _split_flow(s):
 
 # --------------------------------------------------------------------------- context
 
+def find_git(path=None, cwd=None):
+    """Full path of git from PATH, or None. Only absolute PATH entries other than the current
+    directory count: Windows looks for git.exe in the current directory before PATH (CreateProcess
+    and shutil.which both do), so a git.exe committed to a cloned repo would run."""
+    path = os.environ.get("PATH", "") if path is None else path
+    try:
+        here = os.path.normcase(os.path.abspath(cwd or os.getcwd()))
+    except OSError:
+        here = None
+    name = "git.exe" if os.name == "nt" else "git"
+    for d in path.split(os.pathsep):
+        d = d.strip('"') if os.name == "nt" else d
+        if not d or not os.path.isabs(d) or (os.name == "nt" and not os.path.splitdrive(d)[0]):
+            continue  # relative (or, on Windows, drive-relative) entries depend on the current dir
+        if os.path.normcase(os.path.abspath(d)) == here:
+            continue
+        exe = shutil.which(os.path.join(d, name))  # with a directory part only that file is checked
+        if exe:
+            return exe
+    return None
+
+
 def find_project_root():
     env = os.environ.get("CLAUDE_PROJECT_DIR")
     if env and Path(env).is_dir():
         return Path(env).resolve()
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5
-        )
-        if out.returncode == 0 and out.stdout.strip():
-            return Path(out.stdout.strip()).resolve()
-    except (OSError, subprocess.SubprocessError):
-        pass
+    git = find_git()
+    if git:
+        try:
+            # Bytes, not text=True: git prints the path as UTF-8, and text mode decodes it with the
+            # locale's code page (on Windows the ANSI one, in a reader thread that leaves stdout None
+            # when decoding fails).
+            out = subprocess.run([git, "rev-parse", "--show-toplevel"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+            raw = (out.stdout or b"").rstrip(b"\r\n") if out.returncode == 0 else b""
+            top = raw.decode("utf-8", "replace") if os.name == "nt" else os.fsdecode(raw)
+            if top and Path(top).is_dir():
+                return Path(top).resolve()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     return Path.cwd().resolve()
 
 
