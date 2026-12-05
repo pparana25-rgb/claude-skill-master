@@ -4,7 +4,7 @@ A Claude Code plugin that owns your skill set. It routes tasks to the right skil
 
 ## Why
 
-With dozens of plugins installed, Claude Code cannot fit every skill description into its always-on listing (the budget is about 1% of the context window). It keeps the names and drops most descriptions, so agents pick skills by name alone. skill-master searches the full SKILL.md files instead, and its audits shrink the set until the listing fits again.
+With dozens of plugins installed, Claude Code cannot fit every skill description into its always-on listing (the budget is about 1% of the context window). It keeps the names and drops most descriptions, so agents pick skills by name alone. skill-master searches the full SKILL.md files instead, and its audits shrink the set toward the listing budget. By default that budget is 8,000 characters at a 200K context, so with many plugins even the names alone may not fit.
 
 ## What is in the plugin
 
@@ -57,21 +57,38 @@ To make this automatic, add this line to `~/.claude/CLAUDE.md`, or to a repo's `
 - Remove or edit plugins synced from claude.ai. You turn those off at claude.ai → Customize → Plugins; it tells you which and why. To turn a plugin off for one project (`"<plugin>@synced": false` in that repo's `.claude/settings.json`), `/skill-master:audit` shows the `project-disable` command and runs it only after you approve.
 - Turn off a single skill inside a plugin. Claude Code has no switch for that, so it routes around bad skills instead.
 - Install anything.
+- Edit project settings beyond that one key. `project-disable` keeps the file's indentation, key order and line endings, and refuses your home folder, a folder that holds the Claude config dir, a folder that does not exist and a symlinked `.claude` or `settings.json`.
 - Commit or push. It never commits or pushes; in a cloud session it lists the files it changed so you can.
 
 ## Where data lives
 
-`sh plugins/skill-master/scripts/skillmaster.sh paths`, run from a checkout of this repo, prints it. The first match wins:
+`sh plugins/skill-master/scripts/skillmaster.sh paths`, run from a checkout of this repo, prints it as `state_dir`, with the rule that chose it as `state_dir_source`. The first match wins:
 
-1. `$SKILL_MASTER_HOME`
-2. `registry/` of a checkout of this repo at `~/claude-skill-master` or `/home/user/claude-skill-master` (cloud sessions with this repo attached)
-3. `~/.claude/skill-master/`
+1. `--state-dir <dir>`
+2. `skill-master/` in the Claude config dir given with `--claude-home`, so a run against a test home never writes to your real ledgers
+3. `$SKILL_MASTER_HOME`
+4. `registry/` of a checkout of this repo at `~/claude-skill-master` or, outside Windows, `/home/user/claude-skill-master` (cloud sessions with this repo attached)
+5. `skill-master/` in the Claude config dir: `$CLAUDE_CONFIG_DIR`, else `~/.claude`
 
-Contents: `profile.md` (workload, standing decisions, route-around list, watchlist), `feedback.jsonl` and `usage-events.jsonl` (append-only ledgers), `audits/` (dated reports), `snapshots/` and `inventory.json` (raw JSON from `report --save` and `inventory --save`, git-ignored).
+Contents: `profile.md` (workload, standing decisions, route-around list, watchlist), `feedback.jsonl` and `usage-events.jsonl` (append-only ledgers), `audits/` (dated reports), `snapshots/` and `inventory.json` (raw JSON from `report --save` and `inventory --save`, git-ignored). New state dirs are created private (0700) and new ledgers 0600; existing files keep their modes. While a run appends to a ledger it holds a `<ledger>.lock` file beside it for a moment (git-ignored; one left by a killed run is broken after 30 seconds).
 
-Usage is mined from Claude Code transcripts (`~/.claude/projects/**/*.jsonl`, subagents included). Claude Code deletes transcripts after 30 days by default; the ledger keeps the history. The ledgers hold skill names, timestamps, session ids and project folder names, so keep this repo private.
+Each ledger line is one UTF-8 JSON object:
+
+- `usage-events.jsonl`: `kind` (`skill`, `agent`, `mcp` or `session`), `name`, `source` (`user` or `model`; empty for session markers), `ts`, `session` and `project` (the folder name as Claude Code stores it, `~` for the home folder). Only plugin MCP calls (`mcp__plugin_*`) are recorded, never calls to other connectors. A `session` record is a coverage marker, one per session per UTC day, so sessions without a skill call still count toward the history span and the session totals.
+- `feedback.jsonl`: `id`, `ts`, `skill`, `verdict`, `note`, `agent`, `task`, `session`, `project` (`~` for the home folder) and `known_skill`. The note, task and agent are redacted before they are written: tokens, passwords in URLs, key=value secrets, e-mail addresses, phone numbers and long opaque strings.
+
+Usage is mined from Claude Code transcripts (`projects/**/*.jsonl` in the Claude config dir), including subagent transcripts and Workflow-tool agent transcripts (`subagents/workflows/`; their `journal.jsonl` is skipped). Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default), so `usage` and `report` record every transcript still present, whatever `--days` says (unless given `--no-record`), and the ledger keeps the history. `usage` and `report` also read Claude Code's own lifetime counters, `skillUsage` and `pluginUsage`, from `.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`, or the legacy `.config.json`; with a `--claude-home` other than `~/.claude`, only files inside it). Only those two blocks are read: the same file holds account details and MCP secrets, and nothing else from it is printed or saved. `paths` shows which file that is (`claude_counters_file`). The ledgers hold skill names, timestamps, session ids and project folder names, so keep this repo private.
 
 Cloud containers are wiped when a session ends, and every cloud session starts from a fresh clone. With this repo attached, changes in `registry/` survive only if you commit and push them; without it, everything skill-master writes in a cloud session is lost. `.gitattributes` merges the two ledgers line by line (`merge=union`), so appends from this machine and a cloud session do not conflict when git merges them. GitHub's merge button may not apply that rule, so before you push a branch that changed a ledger, merge the default branch into it locally (`git fetch origin`, then `git merge origin/<default branch>`). On this machine, `git pull --autostash` merges incoming ledger changes even while local appends are uncommitted.
+
+## What it reads
+
+- Plugins and skills: marketplace installs (under `plugins/` in the Claude config dir, or the folder `CLAUDE_CODE_PLUGIN_CACHE_DIR` names; `paths` shows it as `plugins_root`), plugins and skills synced from claude.ai, `~/.claude/skills/`, and the project's `.claude/` skills, commands and agents. Each skill, command and agent file is parsed up to 256 KB; its full size still counts toward its cost.
+- Settings: user, project and local settings, this OS's managed settings file and its `managed-settings.d/*.json` drop-ins. Each plugin's on/off state follows Claude Code's rules, and `report` says why (`enabled_reason`): a `true` only in a project's `.claude/settings.json` does not load a plugin that is not installed, and the reason then gives the `claude plugin install <key> --scope project` command. A `syncClaudeAiPlugins` or `syncClaudeAiSkills` false counts only from user, local or managed settings. MDM policies (macOS profiles, the Windows registry) and claude.ai server-managed settings are not read: where your organization uses them, cross-check with `claude plugin list --json`.
+- The project root is `$CLAUDE_PROJECT_DIR`, else the git top level, else the current folder. git is run only from an absolute `PATH` entry other than the current folder, so a git reachable only through a relative `PATH` entry is ignored; pass `--project <repo>` before the command to set the root yourself.
+- Known gaps: plugins under a project's `.claude/skills` are not found; `strictPluginOnlyCustomization` and `strictKnownMarketplaces` blocking skills-dir plugins, a SKILL.md at a plugin's root, a marketplace entry's own skill lists and `skillOverrides` are not modelled; `--add-dir` and `--settings` sources are not read; LSP servers (`lspServers`) are not counted as something a plugin can be used for.
+
+Everything it reads is treated as data: its output starts with a notice saying so, and text quoted from installed files is printed escaped.
 
 ## Development
 

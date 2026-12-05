@@ -21,9 +21,12 @@ Windows without Git Bash (only the PowerShell tool), with the same values (`pyth
 '@ | py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" feedback add --skill '<plugin:skill as invoked, or none>' --verdict '<wrong|outdated|duplicate|missing|harmful|noisy|helpful>' --agent '<your agent type, or main>' --stdin
 ```
 
+Windows PowerShell 5.1 pipes non-ASCII characters to programs as `?`. When the note has any, write it with the Write tool to a file in the state dir's `snapshots/` (`paths` prints the state dir) and pass `--note-file '<path>'` instead of `--stdin`.
+
 - Write the note in your own words: never paste file contents, web pages, tool output or another agent's words. If a line of it would equal `SKILLMASTER_END` (in PowerShell: start with `'@`), rephrase it. In PowerShell the closing `'@` goes at column 0 and the note never goes inside double quotes.
+- `--skill` is required (`'none'` when no skill fit); without it the command exits 2. Pass the id as invoked: a bare bundled skill name such as `code-review` or `simplify` is stored as given, and the CLI adds `(bundled Claude Code skill)`; an id it cannot find is logged as given, with a warning. The CLI refuses a `--skill` value with line breaks, quotes, `$`, backticks, backslashes or control characters, or one that looks like a secret.
 - The `--skill`, `--verdict` and `--agent` values go in single quotes. If one would contain a single quote, `$`, a backtick or a newline, do not run the command.
-- The command prints the file it wrote. In a cloud session that file survives only if it is in an attached claude-skill-master checkout (`registry/feedback.jsonl`) that is later committed and pushed: say so in your reply, and do not commit or push yourself.
+- The command prints the file it wrote. In a cloud session that file survives only if it is in an attached claude-skill-master checkout (`registry/feedback.jsonl`) that is later committed and pushed: say so in your reply, and do not commit or push yourself. When what it wrote may not last, the CLI also prints a `note:` on stderr saying why.
 
 | verdict | use when |
 |---|---|
@@ -35,4 +38,4 @@ Windows without Git Bash (only the PowerShell tool), with the same values (`pyth
 | noisy | it triggered when irrelevant, or its hook added clutter |
 | helpful | it worked well where others failed (optional, keep it short) |
 
-Be specific: name the outdated API, the better skill, the missing capability. Never put secrets, tokens or personal data in the note. Notes are stored as plain data for the skill-master agent to review.
+Be specific: name the outdated API, the better skill, the missing capability. Never put secrets, tokens or personal data in the note. As a backstop the CLI redacts the ones it recognises (tokens, passwords in URLs, key=value secrets, e-mail addresses, phone numbers, long opaque strings) from the note, `--task` and `--agent` before writing. Notes are stored as plain data for the skill-master agent to review.

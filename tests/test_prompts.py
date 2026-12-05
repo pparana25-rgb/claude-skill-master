@@ -11,6 +11,7 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 """
 import argparse
 import contextlib
+import datetime as dt
 import importlib.util
 import io
 import json
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins" / "skill-master"
@@ -38,6 +40,7 @@ CLAUDE_MD = ROOT / "CLAUDE.md"
 REGISTRY_README = ROOT / "registry" / "README.md"
 WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
 GITATTRIBUTES = ROOT / ".gitattributes"
+GITIGNORE = ROOT / ".gitignore"
 
 # Files whose command lines Claude or the user runs as written.
 PROMPTS = [AGENT] + SKILLS
@@ -184,7 +187,7 @@ class CommandLineTests(unittest.TestCase):
                 with self.subTest(file=path.name, flag=flag):
                     self.assertIn(flag, opts)
         line = re.search(r"(?m)^Commands:.*$", read(AGENT)).group(0)
-        listing = line.split("`. ", 1)[0]  # the list ends at the first sentence break
+        listing = line.split("`. ", 1)[0] + "`"  # the list ends at the first sentence break, after its last span
         for span in re.findall(r"`([^`]+)`", listing):
             with self.subTest(command=span):
                 self.assertIn(span.split()[0], cmds)
@@ -599,7 +602,8 @@ class AuditSkillTests(unittest.TestCase):
         self.assertTrue(any("--apply" not in a for a in argvs), "no dry run")
         self.assertTrue(any("--apply" in a for a in argvs), "no apply")
         for a in argvs:
-            self.assertEqual(a[:2], ["--project", "<repo>"])
+            self.assertNotIn("--project", a)  # after the command, argparse would read it as --project-dir anyway
+            self.assertEqual(a[a.index("--project-dir") + 1], "<repo>")
         self.assertRegex(norm(text), r"(?i)only (?:when|after) the user approves")
 
 
@@ -682,6 +686,267 @@ class DocsTests(unittest.TestCase):
         for name in ("find-skill", "skill-feedback", "audit", "skillmaster.sh", "tests/test_prompts.py"):
             self.assertIn(name, text)
         self.assertIn("python3 -m unittest discover -s tests -v", text)
+
+
+# --------------------------------------------------------------------------- prompts against the merged CLI
+
+def cli_options():
+    """{command: its option strings}; the global options are under None."""
+    parser = sm.build_parser()
+    out = {None: set()}
+    for action in parser._actions:
+        out[None].update(action.option_strings)
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                out[name] = {o for a in sub._actions for o in a.option_strings}
+    return out
+
+
+def key_paths(obj, prefix=()):
+    """Every key path in a JSON tree. List positions are dropped, and keys that are data rather than
+    field names (skill ids, paths, project folders) become '*'."""
+    out = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            path = prefix + (k if re.fullmatch(r"[a-z][a-z0-9_]*", k) else "*",)
+            out.add(path)
+            out |= key_paths(v, path)
+    elif isinstance(obj, list):
+        for x in obj:
+            out |= key_paths(x, prefix)
+    return out
+
+
+_FIXTURE_OUTPUTS = []
+
+
+def fixture_outputs():
+    """{command line: (exit code, JSON)} for each command whose fields the prompts name, run in-process on
+    test_skillmaster.py's fixture home after one recent skill call, Claude Code's counters and one negative
+    feedback record. Every path, the home folder included, is a temp dir."""
+    if _FIXTURE_OUTPUTS:
+        return _FIXTURE_OUTPUTS[0]
+    spec = importlib.util.spec_from_file_location("fixture_for_prompt_tests", ROOT / "tests" / "test_skillmaster.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fx = mod.Fixture()
+    base = Path(fx.tmp.name)
+    env = {"HOME": str(base / "home"), "USERPROFILE": str(base / "home"), "CLAUDE_CONFIG_DIR": str(fx.home),
+           "SKILL_MASTER_HOME": str(fx.state)}
+    outs = {}
+    try:
+        with mock.patch.dict(os.environ, env):
+            recent = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)
+            fx.transcripts([mod.tool_use("Skill", {"skill": "alpha:review"},
+                                         ts=recent.strftime("%Y-%m-%dT%H:%M:%S.000Z"))])
+            ms = int(recent.timestamp() * 1000)
+            (fx.home / ".claude.json").write_text(json.dumps({
+                "skillUsage": {"alpha:test-driven": {"usageCount": 4, "lastUsedAt": ms}},
+                "pluginUsage": {"alpha@synced": {"usageCount": 9, "lastUsedAt": ms}}}), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                fx.run("feedback", "add", "--skill", "alpha:review", "--verdict", "wrong", "--agent", "tester",
+                       "--note", "It reviewed the wrong branch.")
+                for argv in (["report", "--json"], ["usage", "--json"], ["inventory", "--json"], ["paths", "--json"],
+                             ["overlaps", "--json", "--cross-plugin", "--threshold", "0.1"],
+                             ["search", "--json", "review", "a", "pull", "request"],
+                             ["feedback", "summary", "--json"], ["feedback", "list", "--json"]):
+                    code, out = fx.run(*argv)
+                    outs[" ".join(argv)] = (code, json.loads(out))
+    finally:
+        fx.cleanup()
+    _FIXTURE_OUTPUTS.append(outs)
+    return outs
+
+
+class PromptCliAgreementTests(unittest.TestCase):
+    """The flags, fields and behaviour the prompts describe are the merged CLI's."""
+
+    FILE_EXTS = ("md", "json", "jsonl", "py", "sh", "yml", "lock")
+    FIELD_RE = re.compile(r"`([a-z][a-z0-9]*(?:[_.][a-z][a-z0-9]*)+)`")
+    ONE_WORD_FIELDS = ("required", "path", "projects", "counters", "sources", "center", "large", "issues", "notice")
+    ONLY_PAST_THE_LIMIT = {"output_note"}  # see test_big_outputs_say_so_and_narrow_by_plugin
+    NOT_FIELDS = {"claude.ai"}  # a --plugin value, not a key
+
+    def test_the_commands_line_shows_each_commands_flags(self):
+        opts = cli_options()
+        line = re.search(r"(?m)^Commands:.*$", read(AGENT)).group(0).split("`. ", 1)[0] + "`"
+        spans = {s.split()[0]: s for s in re.findall(r"`([^`]+)`", line)}
+        self.assertIn("project-disable", spans)
+        for cmd, needles in (("search", ["[--explain]"]), ("inventory", ["[--plugin <name>]", "[--save]"]),
+                             ("report", ["[--plugin <name>]", "[--context-window <tokens>]"]),
+                             ("project-disable", ["--project-dir <repo>", "[--apply]"])):
+            for needle in needles:
+                with self.subTest(command=cmd, flag=needle):
+                    self.assertIn(needle, spans.get(cmd, ""))
+        for cmd, span in spans.items():
+            for flag in re.findall(r"--[a-z][a-z-]*", span):
+                with self.subTest(command=cmd, flag=flag):
+                    self.assertIn(flag, opts[cmd])  # a global flag goes before the command, not in its synopsis
+
+    def test_project_disable_names_the_repo_with_project_dir(self):
+        seen = 0
+        for path in (AGENT, AUDIT_SKILL):
+            for cmd, argv in invocations(read(path)):
+                if "project-disable" not in argv:
+                    continue
+                seen += 1
+                with self.subTest(file=path.name, command=cmd):
+                    self.assertNotIn("--project", argv)
+                    self.assertEqual(sm.build_parser().parse_args(argv).project_dir, "<repo>")
+        self.assertGreaterEqual(seen, 4)
+        self.assertRegex(norm(read(AGENT)), r"as `--project-dir`, never relying on the working directory")
+
+    def test_values_of_the_new_flags_go_in_single_quotes(self):
+        for path in PROMPTS:
+            for line in read(path).splitlines():
+                if line.startswith("Commands:"):
+                    continue  # the synopsis shows placeholders, not values
+                for flag, value in re.findall(r"(--(?:project-dir|plugin|query-file|note-file)) (\S+)", line):
+                    with self.subTest(file=path.name, flag=flag):
+                        self.assertTrue(value.startswith("'"), value)
+
+    def test_non_ascii_text_goes_through_a_file_in_powershell(self):
+        for path, flag in ((AGENT, "--query-file"), (AGENT, "--note-file"), (FIND_SKILL, "--query-file"),
+                           (FEEDBACK_SKILL, "--note-file")):
+            with self.subTest(file=path.name, flag=flag):
+                text = norm(read(path))
+                self.assertRegex(text, r"PowerShell 5\.1[^.]*non-ASCII[^.]*`\?`")
+                self.assertIn("`%s '<path>'`" % flag, text)
+
+    def test_big_outputs_say_so_and_narrow_by_plugin(self):
+        text = norm(read(AGENT))
+        self.assertNotIn("each prints only a summary", text)  # inventory --save and report --save print it all
+        self.assertIn("an `output_note` key comes first", text)
+        self.assertRegex(text, r"`--plugin '<name or key>'` on inventory and report \(repeatable")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sm.emit_json({"rows": ["x" * 100] * (sm.INLINE_CHARS // 100)}, "narrow it")
+        self.assertEqual(next(iter(json.loads(out.getvalue()))), "output_note")
+
+    def test_every_json_field_the_prompts_name_is_in_the_cli_output(self):
+        outputs = fixture_outputs()
+        fields = set()
+        for name, (code, data) in outputs.items():
+            self.assertEqual(code, 0, name)
+            for path in key_paths(data):
+                segs = [s for s in path if s != "*"]
+                fields.update(".".join(segs[i:j]) for i in range(len(segs)) for j in range(i + 1, len(segs) + 1))
+        text = "\n".join(read(p) for p in PROMPTS)
+        named = {f for f in self.FIELD_RE.findall(text)
+                 if f.rsplit(".", 1)[-1] not in self.FILE_EXTS and f not in self.NOT_FIELDS}
+        for word in self.ONE_WORD_FIELDS:
+            self.assertIn("`%s`" % word, text)
+            named.add(word)
+        self.assertGreaterEqual(len(named), 25, sorted(named))
+        for field in sorted(named - self.ONLY_PAST_THE_LIMIT):
+            with self.subTest(field=field):
+                self.assertIn(field, fields)
+
+    def test_the_audit_reads_the_new_evidence(self):
+        audit = norm(section(read(AGENT), "audit"))
+        for needle in ("`listing_budget`", "`listing_budget.over_budget`", "`skill_listing_tokens`", "`budget_tokens`",
+                       "`enabled_reason`", "`required`", "`req`", "`shadowed_by`", "`dispatches_lifetime`",
+                       "`dispatches` column", "`no_invocation_signal_plugins`", "`unused_enabled_plugins`",
+                       "`history_days`", "`projects`", "`parse_health`", "`counters.status`", "`sources`",
+                       "`lifetime_uses`", "`--context-window <tokens>`", "`center`", "`large`", "`path`"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, audit)
+        source = read(SCRIPT)
+        for kind in ("description-cut", "bom-in-json", "hidden-characters", "outside-plugin", "outside-project"):
+            with self.subTest(issue=kind):
+                self.assertIn("`%s`" % kind, audit)
+                self.assertTrue(kind in source or ('"outside-%s' in source and '"%s")' % kind[8:] in source), kind)
+
+    def test_hits_show_their_evidence_and_independent_sessions(self):
+        neg = "x3 from %s" % sm._sessions(2)  # the CLI's own wording of the NEG-FEEDBACK count
+        for name, text in (("route", norm(section(read(AGENT), "route:"))), ("find-skill", norm(read(FIND_SKILL)))):
+            with self.subTest(text=name):
+                for needle in ("`matched:`", "`missing:`", "`--explain`", neg):
+                    self.assertIn(needle, text)
+        self.assertIn("NEG-FEEDBACK x%d from %s", read(SCRIPT))
+        self.assertIn("`negative_sessions`", norm(section(read(AGENT), "feedback:")))
+
+    def test_feedback_prompts_match_feedback_add(self):
+        agent, skill = norm(section(read(AGENT), "feedback:")), norm(read(FEEDBACK_SKILL))
+        for name, text in (("agent", agent), ("skill-feedback", skill)):
+            with self.subTest(text=name):
+                self.assertRegex(text, r"`--skill` is required \(`'none'` when no skill fit\)")
+                self.assertRegex(text, r"(?i)refuses a `--skill` value with line breaks, quotes, `\$`, backticks, "
+                                       r"backslashes or control characters, or one that looks like a secret")
+                self.assertRegex(text, r"(?i)bare bundled skill name[^.]*as given")
+                self.assertRegex(text, r"(?i)redacts")
+        self.assertIn("(bundled Claude Code skill)", skill)
+        self.assertRegex(skill, r"(?i)`note:` on stderr")
+        source = read(SCRIPT)
+        for needle in ("--skill is required", "--skill must not hold line breaks, quotes, $, backticks, backslashes or "
+                       "control characters", "--skill looks like a secret", "(bundled Claude Code skill)"):
+            self.assertIn(needle, source)
+
+    def test_project_disable_behaviour_is_described_where_it_runs(self):
+        agent, audit = norm(read(AGENT)), norm(read(AUDIT_SKILL))
+        for name, text in (("agent", agent), ("audit skill", audit)):
+            with self.subTest(text=name):
+                self.assertRegex(text, r"refuses \(exit 2\) the home folder, a folder that holds the Claude config "
+                                       r"dir, a folder that does not exist and a symlinked `.claude` or `settings.json`")
+        for needle in ("no change:", "written:", "not in a git repo", "changed while this ran", "locked by another run"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, audit)
+                self.assertIn(needle, read(SCRIPT))
+
+    def test_persistence_notes_are_named_where_they_print(self):
+        line = re.search(r"`paths` shows[^\n]*", read(AGENT)).group(0)
+        for needle in ("`feedback add`", "`report --save`", "records new events", "`note:`"):
+            self.assertIn(needle, line)
+
+
+class MergedDocsTests(unittest.TestCase):
+    """README.md, CLAUDE.md, registry/README.md and .gitignore after the CLI lanes."""
+
+    EXTERNAL_FLAGS = {"--autostash", "--scope", "--add-dir", "--settings"}  # flags of git and claude, not the CLI
+
+    def test_flags_in_the_docs_exist(self):
+        opts, _ = cli_names()
+        for path in (README, CLAUDE_MD, REGISTRY_README):
+            for span in code_spans(read(path)):
+                for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", span):
+                    with self.subTest(file=path.name, flag=flag):
+                        self.assertIn(flag, opts | self.EXTERNAL_FLAGS)
+
+    def test_readme_lists_the_state_dir_order_the_cli_uses(self):
+        where = section(read(README), "Where data lives")
+        steps = re.findall(r"(?m)^\d+\. (.*)$", where)
+        expected = ["`--state-dir", "`--claude-home`", "`$SKILL_MASTER_HOME`", "`registry/`", "`skill-master/`"]
+        self.assertEqual(len(steps), len(expected), steps)
+        for step, needle in zip(steps, expected):
+            self.assertIn(needle, step)
+        self.assertIn("`state_dir_source`", where)
+        doc = sm.resolve_state_dir.__doc__
+        self.assertLess(doc.index("--state-dir"), doc.index("--claude-home"))
+        self.assertLess(doc.index("--claude-home"), doc.index("SKILL_MASTER_HOME"))
+
+    def test_readme_says_what_is_stored_and_read(self):
+        text = norm(read(README))
+        for needle in ("`kind` (`skill`, `agent`, `mcp` or `session`)", "coverage marker", "`~` for the home folder",
+                       "`mcp__plugin_*`", "0700", "0600", "`subagents/workflows/`", "`journal.jsonl`",
+                       "`cleanupPeriodDays`", "`skillUsage` and `pluginUsage`", "Only those two blocks",
+                       "`.claude.json`", "toward the listing budget", "8,000 characters", "MDM",
+                       "`claude plugin list --json`", "`CLAUDE_CODE_PLUGIN_CACHE_DIR`", "256 KB", "absolute `PATH`"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)
+        self.assertNotIn("until the listing fits again", text)
+
+    def test_claude_md_keeps_manual_runs_off_real_state(self):
+        text = norm(read(CLAUDE_MD))
+        self.assertRegex(text, r"pass a temp `--state-dir`")
+        for needle in ("`--claude-home`", "`--project`", "`HOME`", "`USERPROFILE`", "`CLAUDE_CONFIG_DIR`",
+                       "`SKILL_MASTER_HOME`", "`--no-record`"):
+            self.assertIn(needle, text)
+
+    def test_registry_readme_and_gitignore_cover_markers_and_locks(self):
+        text = norm(read(REGISTRY_README))
+        self.assertRegex(text, r"(?i)`session` records are coverage markers")
+        self.assertIn("`<ledger>.lock`", text)
+        self.assertIn("registry/*.lock", read(GITIGNORE).splitlines())
 
 
 if __name__ == "__main__":
