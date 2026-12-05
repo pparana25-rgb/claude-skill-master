@@ -95,12 +95,29 @@ _AUTH_TOKEN_RE = re.compile(r"(?i)(\bauth(?:entication)?[ _-]?token[ \t]{1,3})([
 # takes no value. A one-letter flag (mysql's -p, redis-cli's -a) is not one: most tools use those for other things.
 _SECRET_FLAG = (r"--?(?!no-)(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:password|passwd|pwd|pass(?:phrase)?|secret|token"
                 r"|bearer|api[_-]?key|apikey|access[_-]?key|key|auth|credentials?)")
-_SECRET_FLAG_RE = re.compile(r"(?i)((?<![^\s\"'])" + _SECRET_FLAG + r"(?:[ \t]{1,3}|=))" + _SECRET_VALUE)
+# Between a flag and its value: spaces, '=', or a list boundary when the text quotes an argument list
+# ("--password", "<value>"), as a note that copies .mcp.json args does.
+_LIST_SEP = r"[\"'][ \t]{0,3},[ \t]{0,3}"
+_SECRET_FLAG_RE = re.compile(r"(?i)((?<![^\s\"'\[])" + _SECRET_FLAG + r"(?:[ \t]{1,3}|=|" + _LIST_SEP + r"))"
+                             + _SECRET_VALUE)
 _SECRET_FLAG_ARG_RE = re.compile(r"(?i)" + _SECRET_FLAG)
 _SECRET_FLAG_EQ_RE = re.compile(r"(?is)\A(\s*" + _SECRET_FLAG + r"=).+")  # one argument: --password=<value>
-# The password in a name:password argument (curl's -u, --user, -U and --proxy-user), not a URL's scheme.
-_USER_PASSWORD_RE = re.compile(r"(?<![^\s\"'])((?:-[uU][ \t]{0,3}|--(?:proxy-)?user(?:[ \t]{1,3}|=))[\"']?"
-                               r"[^\s:\"']{1,64}:)(?!//)([^\s\"']{1,200})")
+# The password in a name:password argument (curl's -u, --user, -U and --proxy-user): a quoted one to its closing
+# quote, spaces and all, an unquoted one to the next space. The name may be empty (-u :password). Not a URL's
+# scheme (-u https://...) and not a Windows drive path (python -u C:\hooks\x.py runs Python unbuffered).
+_USER_FLAG = (r"(?<![^\s\"'\[])((?:-[uU](?:[ \t]{0,3}|" + _LIST_SEP + r")|--(?:proxy-)?user(?:[ \t]{1,3}|=|"
+              + _LIST_SEP + r"))")
+_NOT_A_DRIVE = r"(?![A-Za-z]:[\\/])"
+_USER_PASSWORD_RES = (
+    re.compile(_USER_FLAG + r"\"" + _NOT_A_DRIVE + r"[^\s:\"]{0,64}:)(?!//)([^\"\n]{1,200})(?=\")"),
+    re.compile(_USER_FLAG + r"'" + _NOT_A_DRIVE + r"[^\s:']{0,64}:)(?!//)([^'\n]{1,200})(?=')"),
+    re.compile(_USER_FLAG + r"[\"']?" + _NOT_A_DRIVE + r"[^\s:\"']{0,64}:)(?!//)([^\s\"']{1,200})"),
+)
+# The same in .mcp.json args, one argument at a time: the argument after -u, -U, --user or --proxy-user keeps its
+# `name:` and loses the rest, as does a single --user=name:<rest> argument.
+_USER_FLAG_ARG_RE = re.compile(r"-[uU]|--(?:proxy-)?user")
+_USER_ARG_VALUE_RE = re.compile(r"(?s)\A(\s*" + _NOT_A_DRIVE + r"[^:\s]{0,64}:)(?!//).+")
+_USER_ARG_EQ_RE = re.compile(r"(?s)\A(\s*--(?:proxy-)?user=" + _NOT_A_DRIVE + r"[^:\s]{0,64}:)(?!//).+")
 _EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![\w-])")
 _PHONE_RE = re.compile(r"(?<![\w+])\+[1-9](?:[ .()-]{0,2}[0-9]){6,14}(?![0-9])")  # international form only
 _LONG_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}")
@@ -122,8 +139,8 @@ def redact(s, long_tokens=True):
     name:password`, e-mail addresses and international phone numbers, and, with `long_tokens`, opaque 32+
     character strings (not for ids, where hyphenated names would trip it)."""
     s = _PRIVATE_KEY_RE.sub("[redacted]", str(s if s is not None else ""))
-    for rx in (_URL_PASSWORD_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _SECRET_KV_RE, _SECRET_FLAG_RE,
-               _USER_PASSWORD_RE):
+    for rx in (_URL_PASSWORD_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _SECRET_KV_RE, _SECRET_FLAG_RE) \
+            + _USER_PASSWORD_RES:
         s = rx.sub(lambda m: m.group(1) + "[redacted]", s)
     s = _PHONE_RE.sub("[redacted]", _EMAIL_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", s)))
     return _LONG_TOKEN_RE.sub(_long_token, s) if long_tokens else s
@@ -358,11 +375,12 @@ def text_of(v):
 
 
 def sanitize(s, cap, long_tokens=True):
-    """A ledger field: hidden characters and controls removed, secrets and personal data redacted
-    (redact()), one line, at most `cap` characters. Only the first 4 x cap + 1000 characters are read."""
+    """A ledger field: hidden characters and controls removed, on one line, secrets and personal data redacted
+    (redact()), at most `cap` characters. Only the first 4 x cap + 1000 characters are read. Whitespace is
+    joined before redaction, as in shown(): a flag and its value split by a line break or a run of spaces
+    are joined in the stored line, so they must be redacted joined."""
     s = CTRL_RE.sub("", _HIDDEN_RE.sub("", str(s or "")[: cap * 4 + 1000]))
-    s = redact(s, long_tokens)
-    return re.sub(r"\s+", " ", s).strip()[:cap]
+    return redact(re.sub(r"\s+", " ", s).strip(), long_tokens)[:cap]
 
 
 LOCK_STALE_SECONDS = 30.0  # a ledger lock older than this was left behind by a killed run
@@ -1278,9 +1296,11 @@ def _plugin_mcp(root, pj, issues=None):
                 continue
             args = [text_of(x) for x in as_list(cfg.get("args"))[:4]]
             # the whole value of --password and the like, even one with spaces in it: the argument after the
-            # flag, or the rest of a --password=<value> argument
+            # flag, or the rest of a --password=<value> argument; and the password of a name:password argument
             args = ["[redacted]" if n and _SECRET_FLAG_ARG_RE.fullmatch(args[n - 1].strip())
-                    else _SECRET_FLAG_EQ_RE.sub(r"\1[redacted]", x) for n, x in enumerate(args)]
+                    else _USER_ARG_VALUE_RE.sub(r"\1[redacted]", x) if n and _USER_FLAG_ARG_RE.fullmatch(args[n - 1].strip())
+                    else _USER_ARG_EQ_RE.sub(r"\1[redacted]", _SECRET_FLAG_EQ_RE.sub(r"\1[redacted]", x))
+                    for n, x in enumerate(args)]
             target = cfg.get("url") or " ".join([text_of(cfg.get("command"))] + args)
             servers[name] = {
                 "name": name,

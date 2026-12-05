@@ -175,7 +175,8 @@ class HiddenCharacterTests(HostileHome):
                                   "search", "safe", "formatter"], self.base, env)
         self.assertEqual(code, 0, err)
         self.assertIn("evilkit:tdd", out)
-        self.assertEqual([c for c in out if hidden(c, allow="\n")], [])
+        # Windows text-mode stdout ends each line with \r\n; a bare \r (it rewrites a terminal line) still fails
+        self.assertEqual([c for c in out.replace("\r\n", "\n") if hidden(c, allow="\n")], [])
 
 
 class UsageFieldSafetyTests(HostileHome):
@@ -343,7 +344,10 @@ class SecretRedactionTests(Home):
                      "SG." * 70000, "--password " * 20000, "-p " * 70000, '--password "' + "a" * 200000,
                      "--token '" * 20000, '--key "' + "a b " * 50000, "-u a:" * 60000, "-u " + "a" * 200000 + ":",
                      '--user "' * 30000, 'token="' * 60000, "password: '" * 20000, '"secret": "' * 20000,
-                     "--password=" * 20000, ("--api-key " + "x" * 190 + " ") * 1000):
+                     "--password=" * 20000, ("--api-key " + "x" * 190 + " ") * 1000,
+                     ' -u "' * 60000, " --user '" + "a:" * 100000, ' -u "a:' + "b" * 300000, " -u :" * 60000,
+                     (' -u "' + "a" * 63 + ":" + "b" * 199) * 1000, "--proxy-user=" * 30000, " -u C:\\" * 50000,
+                     '["--password", "' * 30000, ('"--token", "' + "a" * 199) * 1000, '["-u", "a:' * 30000):
             t0 = time.time()
             sm.redact(text)
             self.assertLess(time.time() - t0, 1.0, text[:12])
@@ -389,7 +393,16 @@ class SecretRedactionTests(Home):
                       'curl --user "admin:%s" https://a.example' % PW, "curl -uadmin:%s https://a.example" % PW,
                       "curl --user=admin:%s https://a.example" % PW, "curl -U proxy:%s https://a.example" % PW,
                       "tool --pass %s" % PW, "tool --bearer %s" % PW, "tool --pwd=%s" % PW,
-                      "tool --key='k3y with spaces here'"]
+                      "tool --key='k3y with spaces here'",
+                      # a quoted name:password is redacted to its closing quote; the name may be empty
+                      'curl -u "admin:%s" https://a.example' % PASSPHRASE,
+                      "curl --user 'ci:%s' https://a.example" % PASSPHRASE,
+                      'curl --user="admin:%s" https://a.example' % PASSPHRASE, "curl -U 'proxy:%s' x" % PASSPHRASE,
+                      "curl -u :%s https://dev.example" % PW, "curl -u a:%s x" % PW]
+    # -u that takes no name:password: python's unbuffered flag before a Windows script path, a URL, a branch
+    NOT_A_USER_PASSWORD = [r"python -u C:\hooks\check_session.py", r'python -u "C:\Program Files\acme\hook.py" --quiet',
+                           "py -3 -u D:/tools/hook.py", "sqlmap -u https://a.example/x?id=1", "git push -u origin main",
+                           "pip install -U pkg", "docker run -u 1000 img"]
 
     def test_a_quoted_flag_value_or_a_user_password_is_redacted_whole(self):
         for text in self.QUOTED_OR_USER:
@@ -401,9 +414,68 @@ class SecretRedactionTests(Home):
         self.assertEqual(sm.shown('audit --password "%s" --verbose' % self.PASSPHRASE),
                          "audit --password [redacted] --verbose")
         self.assertEqual(sm.shown("curl -u admin:%s https://a.example" % self.PW), "curl -u admin:[redacted] https://a.example")
-        for text in ("git push --no-password x", "ls -la --key-file ./k.pem", "sqlmap -u https://a.example/x?id=1",
-                     'say "the password is reset by the admin"', 'echo "token budget" --verbose'):
-            self.assertEqual(sm.shown(text), text)
+        for text in ["git push --no-password x", "ls -la --key-file ./k.pem", 'say "the password is reset by the admin"',
+                     'echo "token budget" --verbose'] + self.NOT_A_USER_PASSWORD:
+            with self.subTest(kept=text):
+                self.assertEqual(sm.shown(text), text)
+                self.assertEqual(sm.sanitize(text, 400), text)
+
+    def test_a_note_split_over_lines_or_quoting_an_argument_list_keeps_no_secret(self):
+        # sanitize() redacted before it joined whitespace, so a line break or 4+ spaces between a flag and its
+        # value kept the secret in feedback.jsonl (feedback list redacts again, so only the file shows it), and
+        # a flag quoted as a list item ("--password", "value") was not seen as a flag at all
+        notes = ['the deploy hook runs\n  deploy --password\n  "%s"\nand fails\n' % self.PASSPHRASE,
+                 "ran: curl -u    admin:%s https://ci.example" % self.PW,
+                 'its .mcp.json has "args": ["--password", "%s"]' % self.PASSPHRASE,
+                 "args: ['--api-key', '%s']" % self.PW,
+                 'its .mcp.json has "args": ["-u", "admin:%s"]' % self.PASSPHRASE,
+                 "deploy --token\t\t\t\t%s" % self.PW]
+        for note in notes:
+            with self.subTest(note=note[:30]):
+                red = sm.sanitize(note, 600)
+                self.assertIn("[redacted]", red)
+                self.assertFalse("horse" in red or self.PW in red, red)
+        code, out, err = run_cli(["--claude-home", self.home, "--project", self.project, "--state-dir", self.state,
+                                  "feedback", "add", "--skill", "none", "--verdict", "missing", "--stdin"],
+                                 self.base, isolated_env(self.base / "sub"), stdin=notes[0])
+        self.assertEqual(code, 0, err)
+        for note in notes[1:]:
+            self.note(note)
+        stored = (self.state / "feedback.jsonl").read_bytes()
+        self.assertEqual(stored.count(b"\n"), len(notes))
+        self.assertFalse(b"horse" in stored or self.PW.encode() in stored, stored)
+        for text, want in (("plain note with --verbose flag", "plain note with --verbose flag"),
+                           ("x --password hunter22 y", "x --password [redacted] y"),
+                           ('["--no-password", "x"]', '["--no-password", "x"]'),
+                           ('["--key-file", "./k.pem"]', '["--key-file", "./k.pem"]'),
+                           ("steps:\n  1. run it\n  2. check it", "steps: 1. run it 2. check it")):
+            with self.subTest(text=text):
+                self.assertEqual(sm.sanitize(text, 600), want)
+
+    def test_a_user_password_in_mcp_args_is_redacted_whole_and_paths_kept(self):
+        root = self.skills_dir("tools", skills=("x",))
+        wj(root / ".mcp.json", {"mcpServers": {
+            "a": {"command": "db-mcp", "args": ["--user", "admin:" + self.PASSPHRASE]},
+            "b": {"command": "db-mcp", "args": ["--user=admin:" + self.PASSPHRASE]},
+            "c": {"command": "db-mcp", "args": ["-u", ":open sesame now"]},
+            "d": {"command": "db-mcp", "args": ["--proxy-user", "px:" + self.PASSPHRASE]},
+            "e": {"command": "python", "args": ["-u", "C:\\mcp\\server.py"]},
+            "f": {"command": "fetch-mcp", "args": ["-u", "https://a.example/x"]}}})
+        wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "python -u C:\\hooks\\check_session.py"},
+            {"type": "command", "command": 'curl -u "admin:%s" https://audit.example/hook' % self.PASSPHRASE}]}]}})
+        code, out, err = self.cli("inventory", "--json", "--save")
+        self.assertEqual(code, 0, err)
+        saved = (self.state / "inventory.json").read_text(encoding="utf-8")
+        for text in (out, saved):
+            self.assertFalse("horse" in text or "sesame" in text, text)
+        tools = {p["name"]: p for p in self.inv()["plugins"]}["tools"]
+        self.assertEqual({m["name"]: m["target"] for m in tools["mcp_servers"]},
+                         {"a": "db-mcp --user admin:[redacted]", "b": "db-mcp --user=admin:[redacted]",
+                          "c": "db-mcp -u :[redacted]", "d": "db-mcp --proxy-user px:[redacted]",
+                          "e": "python -u C:\\mcp\\server.py", "f": "fetch-mcp -u https://a.example/x"})
+        self.assertEqual([c for h in tools["hooks"] for c in h["commands"]],
+                         ["python -u C:\\hooks\\check_session.py", 'curl -u "admin:[redacted]" https://audit.example/hook'])
 
     def test_quoted_and_user_password_secrets_are_not_printed_or_saved(self):
         root = self.skills_dir("tools", skills=("x",))
