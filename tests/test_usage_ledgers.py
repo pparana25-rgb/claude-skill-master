@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -623,6 +624,155 @@ class BundledSkillTests(unittest.TestCase):
         self.assertNotIn("warning", out)
         self.h.run("feedback", "add", "--skill", "engineering:code-review", "--verdict", "helpful")
         self.assertEqual([r["skill"] for r in sm.read_jsonl(self.h.feedback)], ["code-review", "engineering:code-review"])
+
+
+# --------------------------------------------------------------------------- Claude Code's own counters
+
+CANARY = "LEAKCANARY"
+
+
+class ClaudeCounterTests(unittest.TestCase):
+    """correctness:1: Claude Code's skillUsage and pluginUsage counters, found where Claude Code keeps them."""
+
+    def setUp(self):
+        self.h = Home()
+        self.h.plugin("alpha", skills=("tdd",), hooks=("SessionStart",))
+        self.h.plugin("guard", hooks=("PostToolUse", "SessionStart"))  # hook-only
+        self.h.plugin("noisy", skills=("lint",), hooks=("UserPromptSubmit",))
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def counters(self, skills=None, plugins=None, path=None):
+        doc = {  # the same file holds account details and MCP secrets: none of it may surface
+            "oauthAccount": {"emailAddress": CANARY + "@example.invalid", "accountUuid": CANARY + "-uuid"},
+            "userID": CANARY + "-user",
+            "mcpServers": {"x": {"env": {"API_KEY": CANARY + "-key"}, "headers": {"Authorization": "Bearer " + CANARY}}},
+            "projects": {"/home/" + CANARY + "/work": {"allowedTools": []}},
+        }
+        if skills is not None:
+            doc["skillUsage"] = {k: {"usageCount": n, "lastUsedAt": t} for k, (n, t) in skills.items()}
+        if plugins is not None:
+            doc["pluginUsage"] = {k: {"usageCount": n, "lastUsedAt": t, "lastUsedNumStartups": 3}
+                                  for k, (n, t) in plugins.items()}
+        wj(path or (self.h.home / ".claude.json"), doc)
+
+    def cli(self, env, *argv):
+        r = subprocess.run([sys.executable, str(SCRIPT)] + list(argv), capture_output=True, text=True,
+                           encoding="utf-8", env=env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_a_skill_counted_only_by_claude_code_is_used_in_the_window(self):
+        self.counters(skills={"alpha:tdd": (40, ms_ago(10))})  # no transcript: cleaned up, or not persisted
+        st = self.h.usage()
+        tdd = {r["id"]: r for r in st["items"]}["alpha:tdd"]
+        self.assertEqual((tdd["uses"], tdd["sources"], tdd["lifetime_uses"]), (1, ["counter"], 40))
+        self.assertEqual(tdd["counter_last_used"][:10], ago(10)[:10])
+        self.assertNotIn("alpha", st["unused_enabled_plugins"])
+        self.assertEqual(st["counters"]["status"], "read")
+
+    def test_a_counted_use_before_the_window_is_context_not_use(self):
+        self.counters(skills={"alpha:tdd": (40, ms_ago(45))})
+        st = self.h.usage()
+        self.assertEqual(st["items"], [])
+        self.assertIn("alpha", st["unused_enabled_plugins"])
+        self.assertEqual(st["counters"]["skills"]["alpha:tdd"]["lifetime_uses"], 40)
+
+    def test_one_use_in_both_the_transcript_and_the_counter_counts_once(self):
+        self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(1))])
+        self.counters(skills={"tdd": (1, ms_ago(1))})  # entries are looked up by bare name too
+        tdd = self.h.usage()["items"][0]
+        self.assertEqual((tdd["id"], tdd["uses"], tdd["sources"], tdd["lifetime_uses"]),
+                         ("alpha:tdd", 1, ["counter", "transcript"], 1))
+
+    def test_plugin_dispatch_counts_are_cost_never_use(self):
+        # pluginUsage is seeded on install, refreshed on re-enable and driven up by every hook run
+        self.counters(skills={"alpha:tdd": (10, ms_ago(60))},
+                      plugins={"alpha@synced": (50, ms_ago(0)), "Noisy@Synced": (300, ms_ago(0))})
+        st = self.h.usage()
+        self.assertEqual(st["unused_enabled_plugins"], ["alpha", "noisy"])
+        self.assertEqual(st["counters"]["plugins"]["alpha"], {"dispatches_lifetime": 50, "auto_dispatches_lifetime": 40})
+        self.assertEqual(st["counters"]["plugins"]["noisy"]["dispatches_lifetime"], 300, "keys match in any case")
+
+    def test_seeded_zero_count_entries_are_ignored(self):
+        self.counters(skills={"alpha:tdd": (0, ms_ago(0))}, plugins={"alpha@synced": (0, ms_ago(0))})
+        st = self.h.usage()
+        self.assertEqual(st["items"], [])
+        self.assertIn("alpha", st["unused_enabled_plugins"])
+        self.assertNotIn("alpha:tdd", st["counters"]["skills"])
+        self.assertEqual(st["counters"]["plugins"]["alpha"]["dispatches_lifetime"], 0)
+
+    def test_hook_only_plugins_are_reported_as_not_measurable(self):
+        self.counters(plugins={"guard@synced": (300, ms_ago(0))})
+        st = self.h.usage()
+        self.assertNotIn("guard", st["unused_enabled_plugins"])
+        self.assertEqual(st["no_invocation_signal_plugins"], [{
+            "plugin": "guard", "hook_events": ["PostToolUse", "SessionStart"], "dispatches_lifetime": 300,
+            "note": "hooks ran ~300 times; use not measurable"}])
+        self.assertIn("guard: hooks ran ~300 times; use not measurable", self.h.run("usage")[1])
+        rep = json.loads(self.h.run("report", "--json", "--no-record")[1])
+        self.assertEqual([p["plugin"] for p in rep["usage"]["no_invocation_signal_plugins"]], ["guard"])
+        self.assertEqual({r["plugin"]: r for r in rep["plugins"]}["guard"]["dispatches_lifetime"], 300)
+        self.assertIn("| dispatches |", self.h.run("report", "--no-record")[1])
+
+    def test_missing_or_malformed_counter_files_change_nothing(self):
+        bad_shapes = {"skillUsage": [1], "pluginUsage": {"alpha@synced": "x", "guard@synced": {"usageCount": "many"}}}
+        for raw in (None, b"{not json", b"[1, 2]", b"\xff\xfe\x00 not utf-8", json.dumps(bad_shapes).encode("utf-8")):
+            with self.subTest(raw=raw):
+                path = self.h.home / ".claude.json"
+                if raw is None:
+                    self.assertFalse(path.exists())
+                else:
+                    path.write_bytes(raw)
+                st = self.h.usage("--no-record")
+                self.assertEqual(st["unused_enabled_plugins"], ["alpha", "noisy"])
+                self.assertEqual(st["no_invocation_signal_plugins"][0]["note"],
+                                 "hooks ran an unknown number of times; use not measurable")
+                self.assertEqual(st["counters"]["status"], "missing" if raw is None else
+                                 "read" if raw.startswith(b"{\"") else "unreadable")
+
+    def test_only_the_two_counters_are_taken_from_the_config_file(self):
+        self.counters(skills={"alpha:tdd": (4, ms_ago(2))}, plugins={"guard@synced": (9, ms_ago(0))})
+        outs = [self.h.run("usage", "--json")[1], self.h.run("usage")[1],
+                self.h.run("report", "--json", "--save")[1], self.h.run("report")[1]]
+        self.assertIn('"lifetime_uses": 4', outs[0])
+        for out in outs:
+            self.assertNotIn(CANARY, out)
+        saved = [f for f in self.h.state.rglob("*") if f.is_file()]
+        self.assertTrue(any(f.parent.name == "snapshots" for f in saved))
+        for f in saved:
+            self.assertNotIn(CANARY, f.read_text(encoding="utf-8", errors="replace"), f)
+
+    def test_the_legacy_config_file_is_read_only_when_the_modern_one_is_missing(self):
+        self.counters(skills={"alpha:tdd": (3, ms_ago(1))}, path=self.h.home / ".config.json")
+        self.assertEqual(self.h.usage("--no-record")["items"][0]["lifetime_uses"], 3)
+        self.counters(skills={"alpha:tdd": (8, ms_ago(1))})
+        self.assertEqual(self.h.usage("--no-record")["items"][0]["lifetime_uses"], 8)
+
+    def test_an_explicit_claude_home_never_reads_the_users_claude_json(self):
+        env = self.h.env()
+        del env["CLAUDE_CONFIG_DIR"]
+        self.counters(skills={"alpha:tdd": (99, ms_ago(1))}, path=Path(env["HOME"]) / ".claude.json")
+        st = self.cli(env, "--claude-home", str(self.h.home), "--project", str(self.h.project),
+                      "--state-dir", str(self.h.state), "usage", "--json", "--no-record")
+        self.assertEqual(st["items"], [])
+        self.assertEqual((st["counters"]["status"], st["counters"]["file"]),
+                         ("missing", str(self.h.home / ".claude.json")))
+
+    def test_counters_are_found_where_claude_code_keeps_them(self):
+        env = self.h.env()
+        fake_home = Path(env["HOME"])
+        self.counters(skills={"alpha:tdd": (5, ms_ago(1))})                                   # $CLAUDE_CONFIG_DIR/.claude.json
+        self.counters(skills={"alpha:tdd": (77, ms_ago(1))}, path=fake_home / ".claude.json")  # ~/.claude.json
+        args = ("--project", str(self.h.project), "--state-dir", str(self.h.state), "usage", "--json", "--no-record")
+        self.assertEqual(self.cli(env, *args)["items"][0]["lifetime_uses"], 5)
+        # no CLAUDE_CONFIG_DIR: the default ~/.claude keeps its counters beside it, in ~/.claude.json
+        del env["CLAUDE_CONFIG_DIR"]
+        shutil.copytree(str(self.h.home), str(fake_home / ".claude"))
+        st = self.cli(env, *args)
+        self.assertEqual(st["items"][0]["lifetime_uses"], 77)
+        self.assertEqual(st["counters"]["file"], os.path.join("~", ".claude.json"))
 
 
 if __name__ == "__main__":

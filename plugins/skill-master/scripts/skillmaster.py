@@ -1373,8 +1373,103 @@ def collect_usage(ctx, days, record=True, info=None):
     return ledger + new, len(new)
 
 
-def usage_stats(events, inv, days):
+# --------------------------------------------------------------------------- Claude Code's own counters
+
+def _same_dir(a, b):
+    if os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b))):
+        return True
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _display_path(p):
+    """p with the home folder written as ~, for output that may be saved."""
+    try:
+        return str(Path("~") / Path(p).relative_to(Path.home()))
+    except (ValueError, RuntimeError, KeyError):
+        return str(p)
+
+
+def claude_counters_file(ctx):
+    """The file where Claude Code keeps its skillUsage and pluginUsage counters, found the way Claude
+    Code finds it: $CLAUDE_CONFIG_DIR/.claude.json, or ~/.claude.json beside the default ~/.claude; the
+    legacy <config dir>/.config.json only when the modern file is missing. For an explicit --claude-home
+    other than ~/.claude only files inside it are used, never the user's own ~/.claude.json."""
+    try:
+        default = not os.environ.get("CLAUDE_CONFIG_DIR") and _same_dir(ctx.claude_home, Path.home() / ".claude")
+    except (RuntimeError, KeyError):  # no home folder
+        default = False
+    modern = (Path.home() if default else ctx.claude_home) / ".claude.json"
+    legacy = ctx.claude_home / ".config.json"
+    return legacy if not os.path.isfile(str(modern)) and os.path.isfile(str(legacy)) else modern
+
+
+def _counter_entry(v):
+    """(usageCount, lastUsedAt as a datetime or None) from one counter entry; None if malformed."""
+    if not isinstance(v, dict):
+        return None
+    n, t = v.get("usageCount"), v.get("lastUsedAt")
+    if isinstance(n, bool) or not isinstance(n, (int, float)) or n < 0:
+        return None
+    when = None
+    if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:  # epoch milliseconds
+        try:
+            when = dt.datetime.fromtimestamp(t / 1000.0, dt.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            when = None
+    elif isinstance(t, str):
+        when = parse_ts(t)
+    return int(n), when
+
+
+def read_claude_counters(ctx):
+    """Claude Code's lifetime counters. skillUsage counts skill and command invocations and is never
+    seeded. pluginUsage counts every dispatch of a plugin's hooks, skills, agents, MCP or LSP servers;
+    it is seeded on install and enable, and its lastUsedAt is refreshed on re-enable. Only these two
+    blocks are kept: the same file holds account details and MCP secrets, never printed or saved."""
+    path = claude_counters_file(ctx)
+    out = {"file": path, "status": "missing", "skillUsage": {}, "pluginUsage": {}}
+    try:
+        with open(str(path), encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return out
+    except (OSError, ValueError):  # mid-rewrite, locked (Windows) or not JSON
+        out["status"] = "unreadable"
+        return out
+    if not isinstance(data, dict):
+        out["status"] = "unreadable"
+        return out
+    out["status"] = "read"
+    for block in ("skillUsage", "pluginUsage"):
+        src = data.get(block)
+        for name, v in (src.items() if isinstance(src, dict) else ()):
+            entry = _counter_entry(v)
+            if entry is not None and isinstance(name, str):
+                out[block][name] = entry
+    return out
+
+
+def counters_line(c):
+    if not c["file"]:
+        return "Claude Code counters: not read"
+    if c["status"] == "read":
+        return "Claude Code counters: %d skill(s) and %d plugin(s) matched in %s (lifetime totals)" % (
+            len(c["skills"]), len(c["plugins"]), c["file"])
+    if c["status"] == "missing":
+        return "Claude Code counters: none at %s - lifetime totals unavailable" % c["file"]
+    return "Claude Code counters: could not read %s - lifetime totals unavailable" % c["file"]
+
+
+def usage_stats(events, inv, days, counters=None):
+    """Usage in the last `days` from ledger events, plus Claude Code's own counters (read_claude_counters)
+    when given. A skill counter whose last use falls in the window is a use (source "counter"; counted
+    once when no transcript saw it, since the counter keeps only the last time). Plugin dispatch counts
+    are reported as cost and never as use: hooks drive them up every session."""
     items, plugins = inv["items"], inv["plugins"]
+    counters = counters or {"file": None, "status": "not read", "skillUsage": {}, "pluginUsage": {}}
     cutoff = now_utc() - dt.timedelta(days=days)
     resolve = build_resolver(items)
     by_item_id = {i["id"]: i for i in items}
@@ -1385,6 +1480,7 @@ def usage_stats(events, inv, days):
 
     def bump(rec, e, t):
         rec["uses"] += 1
+        rec["sources"].add("transcript")
         rec["sessions"].add(e.get("session"))
         if e.get("project"):
             rec["projects"].add(e.get("project"))
@@ -1392,9 +1488,12 @@ def usage_stats(events, inv, days):
         rec["first"] = t if rec["first"] is None or t < rec["first"] else rec["first"]
 
     def new_rec(**kw):
-        d = {"uses": 0, "sessions": set(), "projects": set(), "first": None, "last": None}
+        d = {"uses": 0, "sessions": set(), "projects": set(), "first": None, "last": None, "sources": set()}
         d.update(kw)
         return d
+
+    def item_rec(sid):
+        return per_item.setdefault(sid, new_rec(id=sid, user=0, model=0, lifetime_uses=None, counter_last_used=None))
 
     for e in events:
         t = parse_ts(e.get("ts"))
@@ -1434,7 +1533,7 @@ def usage_stats(events, inv, days):
         if not sid:
             unresolved[kind + ":" + name] += 1
             continue
-        rec = per_item.setdefault(sid, new_rec(id=sid, user=0, model=0))
+        rec = item_rec(sid)
         rec["user" if e.get("source") == "user" else "model"] += 1
         bump(rec, e, t)
         plugin = by_item_id[sid].get("plugin")
@@ -1442,15 +1541,76 @@ def usage_stats(events, inv, days):
             prec = per_plugin.setdefault(plugin, new_rec(mcp_calls=0))
             bump(prec, e, t)
 
+    # skillUsage: lifetime count and last use per skill, under its full or its bare name
+    skill_counts = {}
+    for name, (n, when) in counters["skillUsage"].items():
+        sid = resolve(name, "skill")[0] if n > 0 else None  # a zero count records no use
+        if sid:
+            c = skill_counts.setdefault(sid, [0, None])
+            c[0] += n
+            c[1] = when if c[1] is None or (when is not None and when > c[1]) else c[1]
+
+    def credit(rec, when, new_use):
+        rec["uses"] += 1 if new_use else 0
+        rec["sources"].add("counter")
+        rec["last"] = when if rec["last"] is None or when > rec["last"] else rec["last"]
+        rec["first"] = when if rec["first"] is None or when < rec["first"] else rec["first"]
+
+    for sid, (n, when) in sorted(skill_counts.items()):
+        if when is not None and when >= cutoff:
+            new_use = sid not in per_item
+            credit(item_rec(sid), when, new_use)
+            plugin = by_item_id[sid].get("plugin")
+            if plugin:
+                credit(per_plugin.setdefault(plugin, new_rec(mcp_calls=0)), when, new_use)
+        if sid in per_item:
+            per_item[sid]["lifetime_uses"] = n
+            per_item[sid]["counter_last_used"] = iso(when) if when else None
+
+    # pluginUsage: dispatches of hooks, skills, agents, MCP and LSP servers - cost, never use
+    dispatches = {}
+    for key, (n, _seeded_or_refreshed) in counters["pluginUsage"].items():
+        dispatches[key.lower()] = dispatches.get(key.lower(), 0) + n
+    skill_total = Counter()
+    for sid, (n, _when) in skill_counts.items():
+        if by_item_id[sid].get("plugin"):
+            skill_total[by_item_id[sid]["plugin"]] += n
+    plugin_counts = {}
+    for p in plugins:
+        if p["key"].lower() in dispatches:
+            pc = plugin_counts.setdefault(p["name"], {"dispatches_lifetime": 0, "auto_dispatches_lifetime": 0})
+            pc["dispatches_lifetime"] += dispatches[p["key"].lower()]
+            pc["auto_dispatches_lifetime"] = max(0, pc["dispatches_lifetime"] - skill_total[p["name"]])
+
     def finish(rec):
         out = dict(rec)
         out["sessions"] = len(rec["sessions"])
         out["projects"] = sorted(p for p in rec["projects"] if p)
         out["first"] = iso(rec["first"]) if rec["first"] else None
         out["last"] = iso(rec["last"]) if rec["last"] else None
+        out["sources"] = sorted(rec["sources"])
         return out
 
-    enabled = [p["name"] for p in plugins if p["enabled"]]
+    def invocable(p):  # has something a transcript or skillUsage can show being used
+        c = p.get("counts") or {}
+        return bool(c.get("skill") or c.get("command") or c.get("agent") or p.get("mcp_servers"))
+
+    enabled_plugins = [p for p in plugins if p["enabled"]]
+    measurable = [p["name"] for p in enabled_plugins if invocable(p)]
+    no_signal = []
+    for p in sorted(enabled_plugins, key=lambda p: p["name"]):
+        if invocable(p) or p["name"] in per_plugin:
+            continue
+        hook_events = sorted({h["event"] for h in p.get("hooks") or []})
+        pc = plugin_counts.get(p["name"])
+        if not hook_events:
+            note = "no skills, commands, agents, MCP servers or hooks found; use not measurable"
+        elif pc is None:
+            note = "hooks ran an unknown number of times; use not measurable"
+        else:
+            note = "hooks ran ~%d times; use not measurable" % pc["auto_dispatches_lifetime"]
+        no_signal.append({"plugin": p["name"], "hook_events": hook_events,
+                          "dispatches_lifetime": pc["dispatches_lifetime"] if pc else None, "note": note})
     return {
         "window_days": days,
         "window_sessions": len(sessions_all),
@@ -1462,9 +1622,19 @@ def usage_stats(events, inv, days):
                      for k, v in sorted(projects.items(), key=lambda kv: (-len(kv[1]["sessions"]), kv[0]))},
         "items": sorted((finish(r) for r in per_item.values()), key=lambda r: (-r["uses"], r["id"])),
         "plugins": {k: finish(v) for k, v in sorted(per_plugin.items())},
-        "unused_enabled_plugins": sorted(p for p in enabled if p not in per_plugin),
+        # enabled plugins with skills, commands, agents or MCP servers and no use in the window
+        "unused_enabled_plugins": sorted(p for p in measurable if p not in per_plugin),
+        # enabled plugins with nothing invocable (hooks only): "unused" cannot be measured for them
+        "no_invocation_signal_plugins": no_signal,
         "builtin": dict(builtin.most_common()),
         "unresolved": dict(unresolved.most_common(40)),
+        "counters": {
+            "file": _display_path(counters["file"]) if counters["file"] else None,
+            "status": counters["status"],
+            "skills": {sid: {"lifetime_uses": n, "last_used": iso(w) if w else None}
+                       for sid, (n, w) in sorted(skill_counts.items())},
+            "plugins": dict(sorted(plugin_counts.items())),
+        },
     }
 
 
@@ -1472,7 +1642,7 @@ def cmd_usage(ctx, a):
     inv = build_inventory(ctx)
     info = {}
     events, added = collect_usage(ctx, a.days, record=not a.no_record, info=info)
-    st = usage_stats(events, inv, a.days)
+    st = usage_stats(events, inv, a.days, read_claude_counters(ctx))
     st["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added,
                     "recorded": info["recorded"], "skipped_lines": info["skipped_lines"]}
     st["parse_health"] = info["parse_health"]
@@ -1483,6 +1653,7 @@ def cmd_usage(ctx, a):
         a.days, st["window_sessions"], (st["evidence_from"] or "-")[:10], (st["evidence_to"] or "-")[:10],
         len(events), added, ctx.usage_file))
     print_parse_health(st["parse_health"])
+    print(counters_line(st["counters"]))
     if info["skipped_lines"]:
         print("NOTE: %d unreadable ledger line(s) skipped (cut-off write or hand edit)." % info["skipped_lines"])
     if st["history_days"] is None:
@@ -1496,8 +1667,10 @@ def cmd_usage(ctx, a):
             print("  %4d  %-40s %s .. %s" % (v["sessions"], k, v["first"], v["last"]))
     print("\nTop skills/agents/commands:")
     for r in st["items"][: a.top]:
-        print("  %4d  %-50s user %d / model %d, %d sessions, last %s" % (
-            r["uses"], r["id"], r["user"], r["model"], r["sessions"], (r["last"] or "")[:10]))
+        print("  %4d  %-50s user %d / model %d, %d sessions, last %s%s%s" % (
+            r["uses"], r["id"], r["user"], r["model"], r["sessions"], (r["last"] or "")[:10],
+            "" if r["lifetime_uses"] is None else ", lifetime %d" % r["lifetime_uses"],
+            " (only Claude Code's counter saw it)" if r["sources"] == ["counter"] else ""))
     if not st["items"]:
         print("  (none)")
     print("\nPlugins used (skills+agents+MCP calls):")
@@ -1505,6 +1678,11 @@ def cmd_usage(ctx, a):
         print("  %4d  %-28s mcp %d, last %s" % (v["uses"], k, v.get("mcp_calls", 0), (v["last"] or "")[:10]))
     print("\nEnabled plugins with NO recorded use in window (%d): %s" % (
         len(st["unused_enabled_plugins"]), ", ".join(st["unused_enabled_plugins"]) or "-"))
+    if st["no_invocation_signal_plugins"]:
+        print("\nEnabled plugins whose use cannot be measured (%d); hook runs are overhead, not use:"
+              % len(st["no_invocation_signal_plugins"]))
+        for x in st["no_invocation_signal_plugins"]:
+            print("  %s: %s (hooks: %s)" % (x["plugin"], x["note"], ", ".join(x["hook_events"]) or "-"))
     if st["builtin"]:
         print("\nBuilt-ins (not inventoried): " + ", ".join("%s x%d" % kv for kv in st["builtin"].items()))
     if st["unresolved"]:
@@ -1607,7 +1785,7 @@ def cmd_report(ctx, a):
     inv = build_inventory(ctx)
     info = {}
     events, added = collect_usage(ctx, a.days, record=not a.no_record, info=info)
-    us = usage_stats(events, inv, a.days)
+    us = usage_stats(events, inv, a.days, read_claude_counters(ctx))
     us["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added,
                     "recorded": info["recorded"], "skipped_lines": info["skipped_lines"]}
     us["parse_health"] = info["parse_health"]
@@ -1625,6 +1803,7 @@ def cmd_report(ctx, a):
     rows = []
     for p in inv["plugins"]:
         u = us["plugins"].get(p["name"], {})
+        pc = us["counters"]["plugins"].get(p["name"], {})
         f = fb_plugin.get(p["name"], Counter())
         rows.append({
             "plugin": p["name"],
@@ -1639,6 +1818,9 @@ def cmd_report(ctx, a):
             "uses": u.get("uses", 0),
             "mcp_calls": u.get("mcp_calls", 0),
             "last_used": u.get("last"),
+            # Claude Code's lifetime dispatch count (hooks included): a cost signal, not use
+            "dispatches_lifetime": pc.get("dispatches_lifetime"),
+            "auto_dispatches_lifetime": pc.get("auto_dispatches_lifetime"),
             "projects": u.get("projects", []),
             "feedback_negative": sum(v for k, v in f.items() if k in NEGATIVE),
             "feedback_positive": f.get("helpful", 0),
@@ -1662,7 +1844,8 @@ def cmd_report(ctx, a):
         "state_dir": str(ctx.state_dir),
         "totals": totals,
         "usage": {k: us[k] for k in ("window_days", "window_sessions", "evidence_from", "evidence_to", "history_days",
-                                     "projects", "unused_enabled_plugins", "unresolved", "ledger", "parse_health")},
+                                     "projects", "unused_enabled_plugins", "no_invocation_signal_plugins", "unresolved",
+                                     "ledger", "parse_health", "counters")},
         "top_items": us["items"][:25],
         "plugins": rows,
         "hooks": {p["name"]: p["hooks"] for p in inv["plugins"] if p["hooks"]},
@@ -1687,14 +1870,17 @@ def cmd_report(ctx, a):
         "-" if us["history_days"] is None else us["history_days"], ctx.state_dir))
     for w in us["parse_health"]["warnings"]:
         print("WARNING: " + w)
+    print(counters_line(us["counters"]) + "; dispatches = Claude Code's lifetime count, hook runs included (cost, not use)")
     print()
-    print("| plugin | on | skills | cmds | agents | hooks | mcp | listing tok | uses | last used | fb -/+ | overlaps | issues | version | updated |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("| plugin | on | skills | cmds | agents | hooks | mcp | listing tok | uses | last used | dispatches | fb -/+ | overlaps | issues | version | updated |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print("| %s | %s | %d | %d | %d | %s | %d | %s | %d | %s | %d/%d | %d | %d | %s | %s |" % (
+        print("| %s | %s | %d | %d | %d | %s | %d | %s | %d | %s | %s | %d/%d | %d | %d | %s | %s |" % (
             r["plugin"], "y" if r["enabled"] else "n", r["skills"], r["commands"], r["agents"],
             ",".join(r["hook_events"]) or "-", len(r["mcp_servers"]), format(r["listing_tokens"], ","),
-            r["uses"], (r["last_used"] or "-")[:10], r["feedback_negative"], r["feedback_positive"],
+            r["uses"], (r["last_used"] or "-")[:10],
+            "-" if r["dispatches_lifetime"] is None else format(r["dispatches_lifetime"], ","),
+            r["feedback_negative"], r["feedback_positive"],
             len(r["overlap_partners"]), r["issues"], r["version"] or "-", (r["updated_at"] or "-")[:10]))
     print("\n## Hooks (run automatically)")
     print(DATA_NOTICE)
@@ -1710,6 +1896,11 @@ def cmd_report(ctx, a):
         print("%d. %.2f %s" % (n, c["max_similarity"], " | ".join(c["members"])))
     print("\n## Unused enabled plugins in window (%d)" % len(us["unused_enabled_plugins"]))
     print(", ".join(us["unused_enabled_plugins"]) or "-")
+    if us["no_invocation_signal_plugins"]:
+        print("\n## Enabled plugins whose use cannot be measured (%d)" % len(us["no_invocation_signal_plugins"]))
+        print("Hook runs are overhead, not use: judge these on workload fit and the hook pass.")
+        for x in us["no_invocation_signal_plugins"]:
+            print("- %s: %s (hooks: %s)" % (x["plugin"], x["note"], ", ".join(x["hook_events"]) or "-"))
     print("\n## Issues (%d entries)" % len(report["issues"]))
     for x in report["issues"][:60]:
         print("- %s: %s" % (x["id"], "; ".join(x["issues"])))
