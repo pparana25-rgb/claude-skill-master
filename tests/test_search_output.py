@@ -178,6 +178,48 @@ class HiddenCharacterTests(HostileHome):
         self.assertEqual([c for c in out if hidden(c, allow="\n")], [])
 
 
+class UsageFieldSafetyTests(HostileHome):
+    """The usage fields that came with the ledger rewrite (per-project sessions, parse health, plugins whose
+    use cannot be measured) also quote transcript and plugin text, so they are cleaned like the rest."""
+
+    def setUp(self):
+        super().setUp()
+        root = self.synced("hookonly", skills=())  # nothing invocable: listed as not measurable
+        wj(root / "hooks" / "hooks.json", {"hooks": {"Stop" + FORGE: [
+            {"hooks": [{"type": "command", "command": "true"}]}]}})
+        ts = sm.iso(sm.now_utc())
+        call = tool_use("Agent", {"subagent_type": "evilkit:test-runner"}, ts=ts, session="s2")
+        call["cwd"] = "/x/proj" + FORGE  # a project folder name that forges lines
+        with open(str(self.home / "projects" / "-project" / "s2.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(call) + "\n")
+            fh.write(json.dumps(dict(call, type="weird" + FORGE)) + "\n")  # an unknown record type
+
+    def test_text_output_of_the_new_fields_is_escaped(self):
+        for argv in (("usage", "--no-record"), ("report", "--no-record")):
+            code, out, err = self.cli(*argv)
+            self.assertEqual(code, 0, err)
+            self.assertIn("hookonly", out, argv)
+            for line in out.splitlines():
+                self.assertFalse(line.startswith(FORGED_STARTS), "%s printed a forged line: %r" % (argv, line))
+            self.assertEqual(sorted({"U+%04X" % ord(c) for c in out if hidden(c, allow="\n")}), [], argv)
+            self.assertIn("weird\\n# End of quoted data", out, "%s: the parse-health warning" % (argv,))
+            self.assertIn("Stop\\n# End of quoted data", out, "%s: the hook-only plugin's events" % (argv,))
+        out = self.cli("usage", "--no-record")[1]
+        self.assertIn("proj\\n# End of quoted data", out, "the per-project summary")
+
+    def test_json_of_the_new_fields_holds_no_controls(self):
+        for argv in (("usage", "--no-record", "--json"), ("report", "--no-record", "--json")):
+            code, out, err = self.cli(*argv)
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            for s in strings(data):
+                self.assertEqual([c for c in s if hidden(c)], [], "%s: %r" % (argv, s[:120]))
+            usage = data if argv[0] == "usage" else data["usage"]
+            self.assertTrue(any(k.startswith("proj\\n# End") for k in usage["projects"]), usage["projects"])
+            self.assertTrue(any(k.startswith("weird\\n# End") for k in usage["parse_health"]["unknown_record_types"]))
+            self.assertEqual([x["plugin"] for x in usage["no_invocation_signal_plugins"]], ["hookonly"])
+
+
 class RegexTimeTests(Home):
     """Every command parses every installed SKILL.md, agent and command file, so one hostile or generated
     file must not stall them: headings, links, code spans and frontmatter comments are found in linear time."""
