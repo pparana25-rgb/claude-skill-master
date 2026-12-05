@@ -638,5 +638,15 @@ class ReportPluginFieldTests(Home):
         self.assertIn("tool@mkt: on, enabledPlugins true in user settings | %s" % root, out)
 
 
+class NotesTests(Home):
+    def test_the_notes_claim_no_precision_that_was_not_measured(self):
+        # Against `claude plugin details`, listing_tokens was 1% to ~25% off per plugin and bytes/4 for
+        # tokens_on_invoke ~30% off either way, so the notes say so instead of "within ~7%".
+        notes = " ".join(self.inv()["notes"])
+        self.assertNotIn("~7%", notes)
+        self.assertIn("not a tokenizer count", notes)
+        self.assertIn("tokens_on_invoke is the file's bytes/4", notes)
+
+
 if __name__ == "__main__":
     unittest.main()
