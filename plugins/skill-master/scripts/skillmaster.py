@@ -629,9 +629,24 @@ def _rel(path, root):
         return str(path)
 
 
+def _outside(path, root, issues, label):
+    """True (and an issue noted) when `path` resolves outside directory `root`, e.g. through a
+    symlink to the user's credentials: such a file is skipped, so none of its text is shown or saved."""
+    try:
+        real, base = Path(path).resolve(), Path(root).resolve()
+    except (OSError, RuntimeError):  # RuntimeError: a symlink loop before Python 3.13; it reads as empty
+        return False
+    if real == base or base in real.parents:
+        return False
+    issues.append("outside-%s: %s resolves to %s, outside the %s; skipped" % (label, _rel(path, root), real, label))
+    return True
+
+
 def _component_json(path, root, effect, issues):
     """Load a plugin's hooks or MCP file. Claude Code cannot parse one that starts with a UTF-8 BOM
     (`claude plugin validate`), so nothing in it loads: skip it and say so in the plugin's issues."""
+    if Path(path).exists() and _outside(path, root, issues, "plugin"):
+        return None
     if has_utf8_bom(path):
         issues.append("bom-in-json: %s starts with a UTF-8 BOM, which Claude Code cannot parse: %s. "
                       "Re-save it as UTF-8 without BOM." % (_rel(path, root), effect))
@@ -712,6 +727,8 @@ def load_plugin(root, origin, emap, extra):
     items, seen, issues = [], set(), []
 
     def add(f, kind, base):
+        if _outside(f, root, issues, "plugin"):
+            return
         try:
             rp = str(f.resolve())
         except OSError:
@@ -814,7 +831,8 @@ def discover_plugins(ctx, emap, sync_enabled):
     return uniq
 
 
-def standalone_items(ctx):
+def standalone_items(ctx, issues=None):
+    issues = [] if issues is None else issues
     items = []
     synced = ctx.claude_home / "skills" / "synced"
     if synced.is_dir():
@@ -838,27 +856,33 @@ def standalone_items(ctx):
     if proj_claude.resolve() != ctx.claude_home.resolve():
         roots.append(("project", proj_claude))
     for origin, base in roots:
+        def foreign(f):  # a cloned repo's file that links outside the repo (the user's own may link anywhere)
+            return origin == "project" and _outside(f, ctx.project_root, issues, "project")
+
         sk = base / "skills"
         if sk.is_dir():
             for d in sorted(sk.iterdir()):
                 if d.is_dir() and d.name != "synced" and (d / "SKILL.md").is_file() \
-                        and not (d / ".claude-plugin" / "plugin.json").is_file():
+                        and not (d / ".claude-plugin" / "plugin.json").is_file() and not foreign(d / "SKILL.md"):
                     items.append(make_item(d / "SKILL.md", "skill", origin=origin))
         ag = base / "agents"
         if ag.is_dir():
             for f in sorted(ag.glob("*.md")):
-                items.append(make_item(f, "agent", origin=origin))
+                if not foreign(f):
+                    items.append(make_item(f, "agent", origin=origin))
         cm = base / "commands"
         if cm.is_dir():
             for f in sorted(cm.rglob("*.md")):
-                items.append(make_item(f, "command", origin=origin, sub=f.parent.relative_to(cm).parts))
+                if not foreign(f):
+                    items.append(make_item(f, "command", origin=origin, sub=f.parent.relative_to(cm).parts))
     return items
 
 
 def build_inventory(ctx):
     emap, sync = enabled_state(ctx)
     plugins = discover_plugins(ctx, emap, sync)
-    standalone = standalone_items(ctx)
+    project_issues = []
+    standalone = standalone_items(ctx, project_issues)
     items = [i for p in plugins for i in p["items"]] + standalone
     return {
         "generated": iso(now_utc()),
@@ -869,7 +893,8 @@ def build_inventory(ctx):
         "standalone": standalone,
         "items": items,
         # issues that belong to no single item, e.g. a plugin file Claude Code cannot load
-        "issues": [{"id": p["key"], "issues": p["issues"]} for p in plugins if p["issues"]],
+        "issues": [{"id": p["key"], "issues": p["issues"]} for p in plugins if p["issues"]]
+        + ([{"id": "project .claude/", "issues": project_issues}] if project_issues else []),
         "notes": [
             "Skills bundled inside Claude Code itself (e.g. code-review, simplify, loop) are not on disk and are not listed.",
             "listing_tokens estimates each entry's always-on listing cost before budget cuts (chars/2.95 + 3; within ~7% of `claude plugin details`).",

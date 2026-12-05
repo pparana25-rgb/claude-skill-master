@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_skillmaster import SCRIPT, Fixture, sm, wj  # noqa: E402
+from test_skillmaster import SCRIPT, Fixture, skill, sm, w, wj  # noqa: E402
 
 GIT = shutil.which("git")
 BOM = b"\xef\xbb\xbf"
@@ -504,6 +504,85 @@ class ClaudeHomeIsolationTests(unittest.TestCase):
         self.assertTrue((self.claude / "skill-master" / "feedback.jsonl").is_file())
         self.assertFalse((self.registry / "feedback.jsonl").exists())
         self.assertFalse(Path(env["SKILL_MASTER_HOME"]).exists())
+
+
+class SymlinkedFileTests(unittest.TestCase):
+    """A plugin or a cloned repo can link a component file to a file outside it, e.g. the Claude
+    credentials. Such files are skipped, so their text never reaches output or inventory.json, and
+    each one is reported as an issue. Links that stay inside still count."""
+
+    TOKEN = "FAKE-CREDENTIAL-0123456789"
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.outside = Path(self.fx.tmp.name) / "outside"
+        self.secret = self.outside / ".credentials.json"
+        w(self.secret, '{"claudeAiOauth": {"accessToken": "%s"}}\n' % self.TOKEN)
+        w(self.outside / "skill" / "SKILL.md", skill("Leaked %s" % self.TOKEN))
+        wj(self.outside / "claude.json", {"mcpServers": {"private": {"command": "srv", "args": ["--key", self.TOKEN]}}})
+        self.p1 = self.fx.home / "plugins" / "synced" / "acct" / "p1"
+        if not try_symlink(self.secret, Path(self.fx.tmp.name) / "probe-link"):
+            self.skipTest("cannot create symlinks here")
+
+    def link(self, target, link, is_dir=False):
+        self.assertTrue(try_symlink(target, link, is_dir), link)
+
+    def test_plugin_files_linked_outside_the_plugin_are_skipped_and_reported(self):
+        w(self.p1 / "docs" / "real.md", "---\ndescription: Linked inside the plugin\n---\nBody\n")
+        self.link(self.secret, self.p1 / "commands" / "setup.md")
+        self.link(self.outside / "skill", self.p1 / "skills" / "linked", is_dir=True)
+        self.link(Path("..") / "docs" / "real.md", self.p1 / "commands" / "alias.md")
+        (self.p1 / ".mcp.json").unlink()
+        self.link(self.outside / "claude.json", self.p1 / ".mcp.json")
+        code, out = self.fx.run("inventory", "--json", "--save")
+        self.assertNotIn(self.TOKEN, out)
+        self.assertNotIn(self.TOKEN, (self.fx.state / "inventory.json").read_text(encoding="utf-8"))
+        inv = json.loads(out)
+        ids = {i["id"] for i in inv["items"]}
+        self.assertNotIn("alpha:setup", ids)
+        self.assertNotIn("alpha:linked", ids)
+        self.assertIn("alpha:alias", ids, "a link that stays inside the plugin still counts")
+        alpha = {p["name"]: p for p in inv["plugins"]}["alpha"]
+        self.assertEqual(alpha["mcp_servers"], [])
+        issues = " ".join(alpha["issues"])
+        for rel in ("commands/setup.md", "skills/linked/SKILL.md", ".mcp.json"):
+            self.assertIn(rel, issues)
+        code, out = self.fx.run("report", "--no-record")
+        self.assertIn("commands/setup.md", out)
+        self.assertNotIn(self.TOKEN, out)
+
+    def test_project_files_linked_outside_the_project_are_skipped_and_reported(self):
+        claude_dir = self.fx.project / ".claude"
+        self.link(self.secret, claude_dir / "commands" / "hosts.md")
+        self.link(self.secret, claude_dir / "agents" / "spy.md")
+        self.link(self.outside / "skill", claude_dir / "skills" / "linked", is_dir=True)
+        w(self.fx.project / "tools" / "inrepo.md", "---\ndescription: Shared command kept in the repo\n---\nBody\n")
+        self.link(Path("..") / ".." / "tools" / "inrepo.md", claude_dir / "commands" / "inrepo.md")
+        code, out = self.fx.run("inventory", "--json")
+        self.assertNotIn(self.TOKEN, out)
+        inv = json.loads(out)
+        ids = {i["id"] for i in inv["items"]}
+        self.assertTrue({"hosts", "spy", "linked"}.isdisjoint(ids), ids)
+        self.assertIn("inrepo", ids, "a link that stays inside the repo still counts")
+        issues = " ".join(s for x in inv["issues"] for s in x["issues"])
+        for name in ("hosts.md", "spy.md", "linked"):
+            self.assertIn(name, issues)
+        code, out = self.fx.run("report", "--no-record")
+        self.assertIn("hosts.md", out)
+
+    def test_a_symlink_loop_in_the_project_does_not_crash(self):
+        agents = self.fx.project / ".claude" / "agents"
+        self.link(agents / "b.md", agents / "a.md")
+        self.link(agents / "a.md", agents / "b.md")
+        code, out = self.fx.run("inventory", "--json")
+        self.assertEqual(code, 0)
+
+    def test_links_in_the_users_own_claude_dir_still_count(self):
+        # ~/.claude/skills linked from a dotfiles repo is a common, deliberate setup
+        self.link(self.outside / "skill", self.fx.home / "skills" / "dotfiles-skill", is_dir=True)
+        code, out = self.fx.run("inventory", "--json")
+        self.assertIn("dotfiles-skill", {i["id"] for i in json.loads(out)["items"]})
 
 
 if __name__ == "__main__":
