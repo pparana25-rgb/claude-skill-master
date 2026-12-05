@@ -133,25 +133,111 @@ def sanitize(s, cap):
     return re.sub(r"\s+", " ", s).strip()[:cap]
 
 
-def append_jsonl(path, records):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in records)
+LOCK_STALE_SECONDS = 30.0  # a ledger lock older than this was left behind by a killed run
+LOCK_WAIT_SECONDS = 40.0   # longer than LOCK_STALE_SECONDS, so a waiter can break such a lock
+
+
+class LedgerLock:
+    """Cross-process lock for one ledger: `<ledger>.lock`, created with O_CREAT|O_EXCL, which works
+    the same on Windows and POSIX. A run killed while holding it leaves the file behind, so a lock
+    older than LOCK_STALE_SECONDS is broken. acquire() returns False if the lock could not be had."""
+
+    def __init__(self, ledger, wait=None, stale=None):
+        self.path = Path(str(ledger) + ".lock")
+        self.wait, self.stale = wait, stale
+        self.token = "%d-%s" % (os.getpid(), os.urandom(6).hex())
+        self.held = False
+
+    def acquire(self):
+        import time
+
+        wait = LOCK_WAIT_SECONDS if self.wait is None else self.wait
+        stale = LOCK_STALE_SECONDS if self.stale is None else self.stale
+        deadline, delay, denied_since = time.monotonic() + wait, 0.01, None
+        while True:
+            try:
+                fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                try:
+                    if time.time() - os.stat(str(self.path)).st_mtime > stale:
+                        os.unlink(str(self.path))
+                        continue
+                except OSError:
+                    pass
+            except PermissionError:
+                # Windows reports a lock file that is being deleted this way. Anywhere else, or if it
+                # lasts, the directory is not writable and waiting will not help.
+                denied_since = denied_since or time.monotonic()
+                if os.name != "nt" or time.monotonic() - denied_since > 2.0:
+                    return False
+            except OSError:
+                return False
+            else:
+                try:
+                    os.write(fd, (self.token + "\n").encode("ascii"))
+                finally:
+                    os.close(fd)
+                self.held = True
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(delay)
+            delay = min(delay * 2, 0.2)
+
+    def release(self):
+        if not self.held:
+            return
+        self.held = False
+        try:
+            with open(str(self.path), encoding="ascii", errors="replace") as fh:
+                mine = fh.read().strip() == self.token
+            if mine:  # never remove a lock another run took after breaking ours as stale
+                os.unlink(str(self.path))
+        except OSError:
+            pass
+
+
+def _ensure_private_dir(d):
+    """Create the state dir owner-only (0700); an existing directory is left as it is."""
+    if not d.is_dir():
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def append_jsonl(path, records, locked=False):
+    """Append records, one JSON object per line: UTF-8 and '\\n' only, also on Windows. A record never
+    joins a cut-off or hand-edited last line. Existing lines are never rewritten. A new file is created
+    owner-only (0600). Takes the ledger lock unless the caller already holds it (locked=True)."""
+    data = b"".join((json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8") for r in records)
     if not data:
         return
-    with open(path, "a", encoding="utf-8") as fh:
-        try:
-            import fcntl  # POSIX only; best effort
-
-            fcntl.flock(fh, fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
-        fh.write(data)
-
-
-def read_jsonl(path):
-    out = []
+    _ensure_private_dir(path.parent)
+    lock = None if locked else LedgerLock(path)
+    if lock is not None and not lock.acquire():
+        print("skillmaster: %s is locked by another run; appending without the lock" % path, file=sys.stderr)
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        fd = os.open(str(path), os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            end = os.lseek(fd, 0, os.SEEK_END)
+            if end:
+                os.lseek(fd, end - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    data = b"\n" + data  # start on a fresh line
+            view = memoryview(data)
+            while view:  # O_APPEND: every write goes to the end
+                view = view[os.write(fd, view):]
+        finally:
+            os.close(fd)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def read_jsonl(path, stats=None):
+    """Records of a JSON-lines file. Lines that are not a JSON object are skipped and counted in
+    stats["skipped"] when a dict is passed. A BOM left by a Windows editor is ignored."""
+    out, skipped = [], 0
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -159,11 +245,16 @@ def read_jsonl(path):
                 try:
                     rec = json.loads(line)
                 except ValueError:
+                    skipped += 1
                     continue
                 if isinstance(rec, dict):
                     out.append(rec)
+                else:
+                    skipped += 1
     except OSError:
         pass
+    if stats is not None:
+        stats["skipped"] = stats.get("skipped", 0) + skipped
     return out
 
 
@@ -925,8 +1016,8 @@ def mcp_plugin(tool_name, plugin_names):
 
 # --------------------------------------------------------------------------- feedback
 
-def load_feedback(ctx):
-    return read_jsonl(ctx.feedback_file)
+def load_feedback(ctx, stats=None):
+    return read_jsonl(ctx.feedback_file, stats)
 
 
 def feedback_by_skill(ctx):
@@ -969,7 +1060,11 @@ def cmd_feedback(ctx, a):
         warn = "" if known in (None, True) else " (warning: skill not found in inventory; logged as given)"
         print("logged %s: %s %s -> %s%s" % (rec["id"], skill, verdict, ctx.feedback_file, warn))
         return 0
-    recs = load_feedback(ctx)
+    fstats = {}
+    recs = load_feedback(ctx, fstats)
+    if fstats.get("skipped"):
+        print("skillmaster: skipped %d unreadable line(s) in %s" % (fstats["skipped"], ctx.feedback_file),
+              file=sys.stderr)
     if a.since:
         cut = now_utc() - dt.timedelta(days=a.since)
         recs = [r for r in recs if (parse_ts(r.get("ts")) or cut) >= cut]
@@ -1088,11 +1183,19 @@ def _event_key(e):
     return "|".join(str(e.get(k, "")) for k in ("session", "ts", "kind", "name", "source"))
 
 
-def collect_usage(ctx, days, record=True):
-    """Merge new transcript events into the ledger (if record) and return all known events."""
-    since = (now_utc() - dt.timedelta(days=days + 1)).timestamp()
-    fresh = list(iter_transcript_events(transcript_files(ctx, since)))
-    ledger = read_jsonl(ctx.usage_file)
+def _dedupe_events(events):
+    """First record per event key. The writer never appends a key twice, so a repeat can only come
+    from a race with an older version or from a merge that kept both sides: count it once."""
+    seen, out = set(), []
+    for e in events:
+        k = _event_key(e)
+        if k not in seen:
+            seen.add(k)
+            out.append(e)
+    return out
+
+
+def _new_events(fresh, ledger):
     keys = {_event_key(e) for e in ledger}
     new = []
     for e in fresh:
@@ -1100,8 +1203,39 @@ def collect_usage(ctx, days, record=True):
         if k not in keys:
             keys.add(k)
             new.append(e)
+    return new
+
+
+def collect_usage(ctx, days, record=True, info=None):
+    """Merge new transcript events into the ledger (if record) and return all known events.
+
+    Before appending, the ledger is read again under the ledger lock and the events are deduplicated
+    against it, so two runs at once cannot both append the same events. If the lock cannot be had,
+    this run reports without recording. info (a dict) receives "recorded" and "skipped_lines"."""
+    info = {} if info is None else info
+    since = (now_utc() - dt.timedelta(days=days + 1)).timestamp()
+    fresh = list(iter_transcript_events(transcript_files(ctx, since)))
+    stats = {}
+    ledger = _dedupe_events(read_jsonl(ctx.usage_file, stats))
+    new = _new_events(fresh, ledger)
     if record and new:
-        append_jsonl(ctx.usage_file, new)
+        _ensure_private_dir(ctx.usage_file.parent)
+        lock = LedgerLock(ctx.usage_file)
+        if lock.acquire():
+            try:
+                stats = {}
+                ledger = _dedupe_events(read_jsonl(ctx.usage_file, stats))
+                new = _new_events(fresh, ledger)
+                if new:
+                    append_jsonl(ctx.usage_file, new, locked=True)
+            finally:
+                lock.release()
+        else:
+            print("skillmaster: another run is recording usage (%s); not recording this time" % lock.path,
+                  file=sys.stderr)
+            record = False
+    info["recorded"] = record
+    info["skipped_lines"] = stats.get("skipped", 0)
     return ledger + new, len(new)
 
 
@@ -1190,15 +1324,19 @@ def usage_stats(events, inv, days):
 
 def cmd_usage(ctx, a):
     inv = build_inventory(ctx)
-    events, added = collect_usage(ctx, a.days, record=not a.no_record)
+    info = {}
+    events, added = collect_usage(ctx, a.days, record=not a.no_record, info=info)
     st = usage_stats(events, inv, a.days)
-    st["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added, "recorded": not a.no_record}
+    st["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added,
+                    "recorded": info["recorded"], "skipped_lines": info["skipped_lines"]}
     if a.json:
         print(json.dumps(st, indent=2, ensure_ascii=False))
         return 0
     print("Usage, last %d days: %d sessions. Evidence spans %s .. %s. Ledger: %d events (+%d now) at %s" % (
         a.days, st["window_sessions"], (st["evidence_from"] or "-")[:10], (st["evidence_to"] or "-")[:10],
         len(events), added, ctx.usage_file))
+    if info["skipped_lines"]:
+        print("NOTE: %d unreadable ledger line(s) skipped (cut-off write or hand edit)." % info["skipped_lines"])
     if st["evidence_from"]:
         span_days = (parse_ts(st["evidence_to"]) - parse_ts(st["evidence_from"])).days
         if span_days < min(a.days, 14):
@@ -1314,8 +1452,11 @@ def cmd_overlaps(ctx, a):
 
 def cmd_report(ctx, a):
     inv = build_inventory(ctx)
-    events, added = collect_usage(ctx, a.days, record=not a.no_record)
+    info = {}
+    events, added = collect_usage(ctx, a.days, record=not a.no_record, info=info)
     us = usage_stats(events, inv, a.days)
+    us["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added,
+                    "recorded": info["recorded"], "skipped_lines": info["skipped_lines"]}
     fb = feedback_by_skill(ctx)
     item_plugin = {i["id"]: (i.get("plugin") or i["origin"]) for i in inv["items"]}
     fb_plugin = defaultdict(Counter)
@@ -1367,7 +1508,7 @@ def cmd_report(ctx, a):
         "state_dir": str(ctx.state_dir),
         "totals": totals,
         "usage": {k: us[k] for k in ("window_days", "window_sessions", "evidence_from", "evidence_to",
-                                     "unused_enabled_plugins", "unresolved")},
+                                     "unused_enabled_plugins", "unresolved", "ledger")},
         "top_items": us["items"][:25],
         "plugins": rows,
         "hooks": {p["name"]: p["hooks"] for p in inv["plugins"] if p["hooks"]},
