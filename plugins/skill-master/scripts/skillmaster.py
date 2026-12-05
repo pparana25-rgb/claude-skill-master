@@ -3391,7 +3391,7 @@ def _splice_enabled_plugins(text, ep, indent):
 def cmd_project_disable(ctx, a):
     proj = Path(a.project_dir).expanduser().resolve() if a.project_dir else ctx.project_root
     for k in a.plugins:
-        if not _PLUGIN_KEY_RE.match(k):
+        if not _PLUGIN_KEY_RE.fullmatch(k):  # `$` would also take a final newline
             die("bad plugin key %r: use <name>@<origin>, e.g. twilio-developer-kit@synced" % k)
     target = _project_settings_file(ctx, proj)
     raw = _read_bytes(target)

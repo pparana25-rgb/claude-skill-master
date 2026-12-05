@@ -428,6 +428,17 @@ class ProjectDisableWriteTests(unittest.TestCase):
         self.assertIn("the whole file is rewritten", out)
         self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), {"x": 1})
 
+    def test_a_key_with_a_line_break_is_refused(self):
+        # `$` also matches before a final newline: 'evil@x\n' was written into the shared file
+        before = self.settings.read_bytes()
+        for key in ("evil@x\n", "evil@x\r\n", "\nevil@x", "evil@x\n\n"):
+            with self.subTest(key=key):
+                code, out, err = run_main(["--claude-home", self.fx.home, "--project", self.fx.project, "--state-dir",
+                                           self.fx.state, "project-disable", key, "--apply"])
+                self.assertEqual(code, 2)
+                self.assertIn("bad plugin key", err)
+                self.assertEqual(self.settings.read_bytes(), before)
+
     def test_keeps_crlf_line_endings(self):
         data = {"model": "opus", "enabledPlugins": {"beta@synced": False}}
         self.settings.write_bytes((json.dumps(data, indent=2) + "\n").replace("\n", "\r\n").encode("utf-8"))
