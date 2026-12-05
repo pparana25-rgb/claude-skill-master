@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -321,13 +322,39 @@ class LauncherFileTests(unittest.TestCase):
                 proc = subprocess.run([exe, "-n", str(LAUNCHER)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.assertEqual(proc.returncode, 0, (shell, proc.stderr))
 
+    def ci_step(self, name):
+        """(the step's text, the lines of its `run: |` block as the shell gets them) for a step of tests.yml."""
+        m = re.search(r"(?ms)^      - name: %s\n(.*?)(?=^      [-#]|\Z)" % re.escape(name), read(WORKFLOW))
+        self.assertTrue(m, "no step %r in tests.yml" % name)
+        run = re.search(r"(?ms)^        run: \|\n(.*)", m.group(1))
+        self.assertTrue(run, "step %r has no run: | block" % name)
+        return m.group(1), textwrap.dedent(run.group(1)).splitlines()
+
     def test_ci_runs_the_launcher_in_every_job(self):
-        text = read(WORKFLOW)
-        step = re.search(r"(?ms)- name: [^\n]*[Ll]auncher[^\n]*\n(.*?)(?=\n      - |\Z)", text)
-        self.assertTrue(step, "no launcher step in tests.yml")
-        self.assertIn("shell: bash", step.group(1))
-        self.assertIn('sh plugins/skill-master/scripts/skillmaster.sh --state-dir "$RUNNER_TEMP/sm" paths', step.group(1))
-        self.assertNotIn("if:", step.group(1))
+        # As the prompts do: by an absolute forward-slash path, a heredoc on stdin, the exit status passed through.
+        body, run = self.ci_step("Launcher runs the CLI")
+        self.assertIn("shell: bash", body)  # Git Bash on Windows
+        # A failed unit test must not skip it, as the implicit if: success() would.
+        self.assertEqual(re.findall(r"(?m)^\s*if:.*$", body), ["        if: ${{ !cancelled() }}"])
+        self.assertEqual(run, [
+            'L="$(cygpath -m "$PWD" 2>/dev/null || pwd)/plugins/skill-master/scripts/skillmaster.sh"',
+            'S="$(cygpath -m "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")/sm"',
+            'sh "$L" --state-dir "$S" paths',
+            "sh \"$L\" --state-dir \"$S\" feedback add --skill none --verdict missing --stdin <<'%s'" % DELIM,
+            "CI round trip: caf\u00e9",
+            DELIM,
+            "grep -q 'caf\u00e9' \"$S/feedback.jsonl\"",
+            'if sh "$L" --state-dir "$S" no-such-command; then exit 1; fi',
+        ])
+
+    def test_ci_pipes_a_here_string_from_windows_powershell(self):
+        body, run = self.ci_step("CLI reads a here-string piped from Windows PowerShell")
+        self.assertIn("shell: powershell", body)  # Windows PowerShell 5.1; shell: pwsh would be PowerShell 7
+        self.assertEqual(re.findall(r"(?m)^\s*if:.*$", body),
+                         ["        if: ${{ !cancelled() && runner.os == 'Windows' }}"])
+        self.assertEqual(run[0], "@'")
+        self.assertEqual(run[-1], "'@ | python plugins/skill-master/scripts/skillmaster.py "
+                                  "--state-dir \"$env:RUNNER_TEMP\\sm\" search --stdin -k 3")
 
 
 @unittest.skipIf(os.name == "nt", "the launcher is POSIX sh; CI runs it on Windows through Git Bash")
