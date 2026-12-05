@@ -816,6 +816,21 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("Anything written outside an attached checkout of this repo is lost.", read(README))
         self.assertRegex(norm(read(README)), r"(?i)never commits or pushes")
 
+    def test_redaction_claims_say_what_the_cli_recognises(self):
+        # 'the value after a password, token or key flag' promised more than the CLI did: a quoted value lost only
+        # its first word, and a one-letter flag (mysql's -p, redis-cli's -a) is not recognised at all.
+        for path in (README, FEEDBACK_SKILL):
+            text = norm(read(path))
+            with self.subTest(file=path.name):
+                self.assertIn("a quoted value whole", text)
+                self.assertIn("name:password", text)
+                self.assertRegex(text, r"(?i)one-letter flag such as mysql's `?-p`?")
+        for claimed in ('--password "correct horse battery staple"', "-u admin:Tr0ub4dor3xyz", "--api-key 'k3y x'"):
+            self.assertNotIn("Tr0ub4dor3xyz", sm.redact(claimed))
+            self.assertIn("[redacted]", sm.redact(claimed))
+        for unrecognised in ("mysql -pS3cretPass db", "redis-cli -a S3cretPass ping"):
+            self.assertEqual(sm.redact(unrecognised), unrecognised)
+
     def test_claude_md_keeps_every_piece_in_sync(self):
         text = read(CLAUDE_MD)
         self.assertNotIn("both skills", text)
