@@ -1620,12 +1620,35 @@ def cmd_paths(ctx, a):
 _PLUGIN_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+$")
 
 
+def _project_settings_file(ctx, proj):
+    """The .claude/settings.json of project dir `proj`, or die() when that file is not one project's
+    own settings: the dir is missing, it is the home folder or holds the Claude config dir (whose
+    settings apply to every project), or the file is reached through a symlink."""
+    if not proj.is_dir():
+        die("project dir %s does not exist; pass --project-dir <repo>" % proj)
+    dot = proj / ".claude"
+    target = dot / "settings.json"
+    if proj == Path.home().resolve():
+        die("%s is your home folder, not a project: %s is your user-wide settings file, so a plugin turned off "
+            "there is off in every project. Pass --project-dir <repo>." % (proj, target))
+    cfg = ctx.claude_home.expanduser().resolve()
+    if proj in cfg.parents:
+        die("%s holds your Claude config dir %s, so it is not a project. Pass --project-dir <repo>." % (proj, cfg))
+    if dot.is_symlink() or target.is_symlink() or target.resolve() != target:
+        die("%s is a symlink or is reached through one (it leads to %s); refusing to edit it" % (target, target.resolve()))
+    return target
+
+
+def _in_git_worktree(path):
+    return any((d / ".git").exists() for d in [path] + list(path.parents))
+
+
 def cmd_project_disable(ctx, a):
     proj = Path(a.project_dir).expanduser().resolve() if a.project_dir else ctx.project_root
-    target = proj / ".claude" / "settings.json"
     for k in a.plugins:
         if not _PLUGIN_KEY_RE.match(k):
             die("bad plugin key %r: use <name>@<origin>, e.g. twilio-developer-kit@synced" % k)
+    target = _project_settings_file(ctx, proj)
     if target.exists():
         # parse and diff the same text: Claude Code also reads settings saved with a BOM
         before = read_json_text(target, bom="settings")
@@ -1658,7 +1681,10 @@ def cmd_project_disable(ctx, a):
         return 0
     if a.apply:
         atomic_write(target, after)
-        print("written: %s  (commit it so every environment, cloud included, picks it up)" % target)
+        if _in_git_worktree(proj):
+            print("written: %s  (commit it so every environment, cloud included, picks it up)" % target)
+        else:
+            print("written: %s  (not in a git repo, so only sessions on this machine see it)" % target)
     else:
         print("dry run - nothing written. Re-run with --apply to write.")
     return 0

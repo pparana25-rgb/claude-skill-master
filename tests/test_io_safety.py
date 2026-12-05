@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_skillmaster import SCRIPT, Fixture, sm  # noqa: E402
+from test_skillmaster import SCRIPT, Fixture, sm, wj  # noqa: E402
 
 GIT = shutil.which("git")
 BOM = b"\xef\xbb\xbf"
@@ -44,6 +44,16 @@ def run_cli(argv, cwd, env, stdin=None):
                           input=None if stdin is None else stdin.encode("utf-8"),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+
+
+def try_symlink(target, link, is_dir=False):
+    """Create a symlink; False where the OS or account cannot (e.g. Windows without the privilege)."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(str(target), str(link), target_is_directory=is_dir)
+    except (OSError, NotImplementedError):
+        return False
+    return True
 
 
 def run_main(argv):
@@ -214,6 +224,101 @@ class ByteOrderMarkTests(unittest.TestCase):
         self.assertEqual([h["event"] for h in alpha["hooks"]], ["SessionStart"])
         self.assertEqual([m["name"] for m in alpha["mcp_servers"]], ["docs"])
         self.assertEqual(alpha["issues"], [])
+
+
+class ProjectDisableScopeTests(unittest.TestCase):
+    """project-disable may only edit one project's .claude/settings.json, never the user-wide file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name).resolve()
+        self.home = self.base / "home"
+        self.user_settings = self.home / ".claude" / "settings.json"
+        wj(self.user_settings, {"model": "opus", "enabledPlugins": {"kept@synced": False}})
+        self.before = self.user_settings.read_bytes()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def project_disable(self, project, *argv, **kw):
+        # --project is always given, so a missing refusal can never write into this checkout
+        return run_main(["--claude-home", kw.get("claude_home") or self.home / ".claude", "--project", project,
+                         "--state-dir", self.base / "state", "project-disable"] + list(argv))
+
+    def test_refuses_the_home_directory(self):
+        with mock.patch.object(sm.Path, "home", return_value=self.home):
+            for argv in (["x@synced"], ["x@synced", "--apply"], ["kept@synced", "--revert", "--apply"],
+                         ["x@synced", "--apply", "--project-dir", self.home]):
+                code, out, err = self.project_disable(self.home, *argv)
+                self.assertEqual(code, 2, (argv, out, err))
+                self.assertIn("home folder", err)
+            with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(self.home)}):
+                code, out, err = run_main(["--claude-home", self.home / ".claude", "--state-dir", self.base / "state",
+                                           "project-disable", "x@synced", "--apply"])
+                self.assertEqual(code, 2, out + err)
+        self.assertEqual(self.user_settings.read_bytes(), self.before)
+
+    def test_refuses_a_directory_that_holds_the_claude_config_dir(self):
+        cfg = self.base / "work" / "claude-config"  # e.g. CLAUDE_CONFIG_DIR=<work>/claude-config
+        wj(cfg / "settings.json", {})
+        for proj in (self.base / "work", self.base):
+            code, out, err = self.project_disable(proj, "x@synced", "--apply", claude_home=cfg)
+            self.assertEqual(code, 2, (proj, out, err))
+            self.assertFalse((proj / ".claude" / "settings.json").exists())
+
+    def test_cli_started_in_the_home_folder_refuses(self):
+        # The reported case: Claude Code started in the home folder, which is not a git repo, and the
+        # agent runs the documented `project-disable <key> --apply` without a project path.
+        env = isolated_env(self.base, HOME=str(self.home), USERPROFILE=str(self.home),
+                           CLAUDE_CONFIG_DIR=str(self.home / ".claude"))
+        code, out, err = run_cli(["--state-dir", self.base / "state", "project-disable", "x@synced", "--apply"],
+                                 self.home, env)
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(self.user_settings.read_bytes(), self.before)
+
+    def test_refuses_a_symlinked_claude_dir(self):
+        proj, elsewhere = self.base / "repo", self.base / "elsewhere"
+        proj.mkdir()
+        wj(elsewhere / "settings.json", {"enabledPlugins": {}})
+        if not try_symlink(elsewhere, proj / ".claude", is_dir=True):
+            self.skipTest("cannot create symlinks here")
+        before = (elsewhere / "settings.json").read_bytes()
+        code, out, err = self.project_disable(proj, "x@synced", "--apply")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("symlink", err)
+        self.assertEqual((elsewhere / "settings.json").read_bytes(), before)
+
+    def test_refuses_a_symlinked_settings_file(self):
+        proj, dotfiles = self.base / "repo", self.base / "dotfiles" / "settings.json"
+        wj(dotfiles, {"enabledPlugins": {}})
+        if not try_symlink(dotfiles, proj / ".claude" / "settings.json"):
+            self.skipTest("cannot create symlinks here")
+        before = dotfiles.read_bytes()
+        code, out, err = self.project_disable(proj, "x@synced", "--apply")
+        self.assertEqual(code, 2, out + err)
+        self.assertTrue((proj / ".claude" / "settings.json").is_symlink(), "the link was replaced by a file")
+        self.assertEqual(dotfiles.read_bytes(), before)
+
+    def test_refuses_a_project_dir_that_does_not_exist(self):
+        code_dir = self.base / "code"
+        code_dir.mkdir()
+        typo = code_dir / "wheelhose"
+        code, out, err = self.project_disable(code_dir, "x@synced", "--project-dir", typo, "--apply")
+        self.assertEqual(code, 2, out + err)
+        self.assertFalse(typo.exists(), "a mistyped project dir was created")
+
+    def test_still_writes_a_real_project_and_says_commit_only_in_a_repo(self):
+        proj = self.base / "code" / "repo"
+        proj.mkdir(parents=True)
+        code, out, err = self.project_disable(proj, "x@synced", "--apply")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads((proj / ".claude" / "settings.json").read_text(encoding="utf-8")),
+                         {"enabledPlugins": {"x@synced": False}})
+        self.assertNotIn("commit it", out)
+        (proj / ".git").mkdir()
+        code, out, err = self.project_disable(proj, "y@synced", "--apply")
+        self.assertEqual(code, 0, err)
+        self.assertIn("commit it", out)
 
 
 if __name__ == "__main__":
