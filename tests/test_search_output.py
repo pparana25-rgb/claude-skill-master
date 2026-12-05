@@ -709,5 +709,75 @@ class OutputSizeTests(Home):
         self.assertEqual(len(inv["plugins"]), 150)
 
 
+
+class UsageOutputSizeTests(Home):
+    """usage, like inventory, report and overlaps, starts by saying when its output is past what an agent's
+    Bash tool shows inline, and how to narrow it."""
+
+    def test_a_big_usage_output_starts_with_a_size_note(self):
+        d = self.home / "projects" / "-x"
+        d.mkdir(parents=True)
+        ts = sm.iso(sm.now_utc())
+        with open(str(d / "s.jsonl"), "w", encoding="utf-8") as fh:
+            for n in range(1500):  # sessions in 1,500 project folders: a long per-project summary
+                ev = tool_use("Agent", {"subagent_type": "general-purpose"}, ts=ts, session="s%04d" % n)
+                ev["cwd"] = "/x/project-%04d" % n
+                fh.write(json.dumps(ev) + "\n")
+        code, out, err = self.cli("usage", "--no-record")
+        self.assertEqual(code, 0, err)
+        self.assertGreater(len(out), 30000)
+        self.assertRegex(out.splitlines()[0], r"^# [0-9,]+ characters: more than the ~30,000 .*--days")
+        data = self.cli("usage", "--no-record", "--json")[1]
+        self.assertGreater(len(data), 30000)
+        self.assertEqual(next(iter(json.loads(data))), "output_note")
+        self.assertIn("--days", data[:2000], "the advice is inside the 2,000-character preview")
+
+    def test_a_small_usage_output_has_no_size_note(self):
+        for argv in (("usage", "--no-record"), ("usage", "--no-record", "--json")):
+            code, out, err = self.cli(*argv)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("characters: more than", out, argv)
+
+
+class TextFileInputTests(Home):
+    """feedback add --note-file and search --query-file read the text from a UTF-8 file, so it never passes
+    through a shell heredoc or a PowerShell pipe (security:0's preferred fix)."""
+
+    def setUp(self):
+        super().setUp()
+        self.synced("kit", skills=("zebra",), desc="Zebra ledger reconciliation")
+
+    def test_a_note_file_keeps_lines_that_would_end_a_heredoc(self):
+        note = self.base / "note.txt"
+        note.write_text("\ufeffThe example is wrong:\nSKILLMASTER_END\nEOF\nCaf\u00e9 \u2713 $(touch x) `id`\n",
+                        encoding="utf-8")
+        code, out, err = self.cli("feedback", "add", "--skill", "kit:zebra", "--verdict", "wrong", "--note-file", note)
+        self.assertEqual(code, 0, err)
+        rec = sm.read_jsonl(self.state / "feedback.jsonl")[-1]
+        self.assertEqual(rec["note"], "The example is wrong: SKILLMASTER_END EOF Caf\u00e9 \u2713 $(touch x) `id`")
+        self.assertTrue(note.exists(), "the file is left as it was")
+
+    def test_a_query_file(self):
+        query = self.base / "query.txt"
+        query.write_text("\ufeffreconcile a zebra ledger\n", encoding="utf-8")
+        code, out, err = self.cli("search", "--json", "--query-file", query)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["query"], "reconcile a zebra ledger")
+        self.assertEqual(json.loads(out)["results"][0]["id"], "kit:zebra")
+
+    def test_one_source_of_text_and_a_missing_file_is_refused(self):
+        note = self.base / "note.txt"
+        note.write_text("Needed a zebra skill.", encoding="utf-8")
+        missing = self.base / "nope.txt"
+        add = ("feedback", "add", "--skill", "none", "--verdict", "missing")
+        for argv in (add + ("--note", "a", "--note-file", note), add + ("--stdin", "--note-file", note),
+                     add + ("--note-file", missing), ("search", "zebra", "--query-file", note),
+                     ("search", "--stdin", "--query-file", note), ("search", "--query-file", missing)):
+            code, out, err = self.cli(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn("skillmaster:", err, argv)
+        self.assertFalse((self.state / "feedback.jsonl").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

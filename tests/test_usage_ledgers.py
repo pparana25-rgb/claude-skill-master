@@ -775,5 +775,67 @@ class ClaudeCounterTests(unittest.TestCase):
         self.assertEqual(st["counters"]["file"], os.path.join("~", ".claude.json"))
 
 
+    def test_paths_shows_the_counters_file_it_reads(self):
+        code, out, err = self.h.run("paths", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["claude_counters_file"], {str(self.h.home / ".claude.json"): False})
+        self.counters(skills={"alpha:tdd": (1, ms_ago(1))})
+        code, out, err = self.h.run("paths")
+        self.assertRegex(out, r"(?m)^claude_counters_file:\n  .*\.claude\.json +exists$")
+
+
+# --------------------------------------------------------------------------- reading feedback
+
+class FeedbackLedgerReadTests(unittest.TestCase):
+    """A record that a union merge or a hand-resolved conflict left twice counts once (portability:6,
+    correctness:11), and negative reports are counted by independent session too (security:8)."""
+
+    def setUp(self):
+        self.h = Home()
+        self.h.plugin("alpha", skills=("tdd", "review"))
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def rec(self, rid, verdict="wrong", session=""):
+        return {"id": rid, "ts": ago(1), "skill": "alpha:tdd", "verdict": verdict, "note": "note " + rid,
+                "agent": "main", "session": session}
+
+    def write(self, recs):
+        self.h.state.mkdir(parents=True, exist_ok=True)
+        self.h.feedback.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+
+    def hit(self):
+        code, out, err = self.h.run("search", "--json", "tdd")
+        self.assertEqual(code, 0, err)
+        return next(r for r in json.loads(out)["results"] if r["id"] == "alpha:tdd")
+
+    def test_a_record_left_twice_by_a_merge_counts_once(self):
+        twice = self.rec("aaaa", session="s1")
+        self.write([twice, self.rec("bbbb", session="s2"), twice])
+        code, out, err = self.h.run("feedback", "list", "--json")
+        self.assertEqual([r["id"] for r in json.loads(out)], ["aaaa", "bbbb"])
+        code, out, err = self.h.run("feedback", "summary", "--json")
+        self.assertEqual(json.loads(out)["alpha:tdd"]["verdicts"], {"wrong": 2})
+        self.assertEqual(self.hit()["feedback"], {"wrong": 2})
+        code, out, err = self.h.run("report", "--json", "--no-record")
+        self.assertEqual(json.loads(out)["feedback"], {"alpha:tdd": {"wrong": 2}})
+
+    def test_negative_reports_are_counted_by_independent_session(self):
+        # s1 twice, and two reports without a session id, which count as one: 2 independent sources
+        self.write([self.rec("r1", session="s1"), self.rec("r2", session="s1"), self.rec("r3"), self.rec("r4"),
+                    self.rec("r5", verdict="helpful", session="s9")])
+        code, out, err = self.h.run("feedback", "summary", "--json")
+        self.assertEqual(json.loads(out)["alpha:tdd"]["negative_sessions"], 2)
+        code, out, err = self.h.run("feedback", "summary")
+        self.assertIn("neg=4 from 2 sessions", out)
+        self.assertEqual(self.hit()["negative_sessions"], 2)
+        code, out, err = self.h.run("search", "tdd")
+        self.assertIn("NEG-FEEDBACK x4 from 2 sessions", out)
+        self.write([self.rec("r1", session="s1")])
+        code, out, err = self.h.run("search", "tdd")
+        self.assertIn("NEG-FEEDBACK x1 from 1 session ", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ Every test works in temp dirs. Subprocess tests set HOME, USERPROFILE, CLAUDE_CO
 SKILL_MASTER_HOME to temp paths, and in-process tests always pass --project, so nothing reads or
 writes real user state or this checkout.
 """
+import _pyio
 import contextlib
 import io
 import json
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -379,6 +381,28 @@ class ProjectDisableWriteTests(unittest.TestCase):
         code, out = self.fx.run("project-disable", "gamma@synced")
         self.assertIn('-{"enabledPlugins": {"beta@synced": false}}\n+{\n', out)
 
+    def test_keeps_crlf_line_endings(self):
+        data = {"model": "opus", "enabledPlugins": {"beta@synced": False}}
+        self.settings.write_bytes((json.dumps(data, indent=2) + "\n").replace("\n", "\r\n").encode("utf-8"))
+        code, out = self.fx.run("project-disable", "gamma@synced", "--apply")
+        self.assertIn("written", out)
+        raw = self.settings.read_bytes()
+        self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), raw)
+        self.assertGreater(raw.count(b"\r\n"), 3)
+        self.assertIs(json.loads(raw.decode("utf-8"))["enabledPlugins"]["gamma@synced"], False)
+
+    def test_lf_settings_stay_lf_where_the_platform_newline_is_crlf(self):
+        # _pyio's text layer honours os.linesep, so this imitates Windows' text mode on any OS
+        def fdopen(fd, *a, **k):
+            return _pyio.open(fd, *a, **k)
+
+        with mock.patch.object(sm.os, "fdopen", fdopen), mock.patch.object(os, "linesep", "\r\n"):
+            code, out = self.fx.run("project-disable", "gamma@synced", "--apply")
+        self.assertIn("written", out)
+        raw = self.settings.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        self.assertIs(json.loads(raw.decode("utf-8"))["enabledPlugins"]["gamma@synced"], False)
+
     def test_no_op_writes_nothing(self):
         # --revert of a key that is not set, with no settings file: nothing is created
         shutil.rmtree(str(self.fx.project / ".claude"))
@@ -639,6 +663,75 @@ class SymlinkedFileTests(unittest.TestCase):
         self.link(self.outside / "skill", self.fx.home / "skills" / "dotfiles-skill", is_dir=True)
         code, out = self.fx.run("inventory", "--json")
         self.assertIn("dotfiles-skill", {i["id"] for i in json.loads(out)["items"]})
+
+
+
+class PersistenceNoteTests(unittest.TestCase):
+    """feedback add, usage (when it records) and report --save say on stderr when what they wrote may not
+    last: a cloud container's own disk is recycled, and a registry checkout in a cloud session keeps changes
+    only once they are committed and pushed (consistency:3). paths says the same on stdout."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.project = self.base / "project"
+        self.project.mkdir()
+        user = self.base / "userhome"  # isolated_env's HOME
+        self.registry = user / "claude-skill-master" / "registry"
+        self.registry.mkdir(parents=True)
+        (self.registry / sm.REGISTRY_MARKER).write_text("", encoding="utf-8")
+        call = {"type": "assistant", "timestamp": sm.iso(sm.now_utc()), "sessionId": "s1", "cwd": "/x/project",
+                "message": {"content": [{"type": "tool_use", "id": "t", "name": "Agent",
+                                         "input": {"subagent_type": "Explore"}}]}}
+        w(user / ".claude" / "projects" / "-x" / "s1.jsonl", json.dumps(call) + "\n")
+
+    def run_cli(self, remote, *argv):
+        env = isolated_env(self.base)
+        del env["SKILL_MASTER_HOME"]  # so the registry checkout in the fake home is the state dir
+        env.pop("CLAUDE_CODE_REMOTE", None)
+        if remote:
+            env["CLAUDE_CODE_REMOTE"] = "true"
+        return run_cli(["--project", self.project] + list(argv), self.base, env)
+
+    def test_writes_to_a_cloud_checkout_say_they_need_a_commit_and_push(self):
+        for argv in (("feedback", "add", "--skill", "none", "--verdict", "missing", "--note", "No zebra skill."),
+                     ("usage",), ("report", "--save", "--no-record")):
+            code, out, err = self.run_cli(True, *argv)
+            self.assertEqual(code, 0, err)
+            self.assertIn("committed and pushed", err, argv)
+            self.assertNotIn("committed and pushed", out, argv)
+        self.assertTrue((self.registry / "feedback.jsonl").is_file())
+        self.assertTrue((self.registry / "usage-events.jsonl").is_file())
+        code, out, err = self.run_cli(True, "paths")
+        self.assertIn("registry checkout", out)
+        self.assertIn("committed and pushed", out)
+
+    def test_no_note_when_nothing_is_written_or_the_state_lasts(self):
+        for argv in (("usage", "--no-record"), ("report", "--no-record")):
+            code, out, err = self.run_cli(True, *argv)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("committed and pushed", err, argv)
+        self.run_cli(True, "usage")  # records the transcript's events
+        code, out, err = self.run_cli(True, "usage")  # nothing new to record
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("committed and pushed", err)
+        code, out, err = self.run_cli(False, "feedback", "add", "--skill", "none", "--verdict", "missing",
+                                      "--note", "No zebra skill.")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("note:", err)
+
+    def test_a_cloud_containers_own_state_dir_is_lost(self):
+        container = types.SimpleNamespace(state_source="default", claude_home=Path("/root/.claude"),
+                                          state_dir=Path("/root/.claude/skill-master"))
+        self.assertIn("lost when a cloud container is recycled", sm.persistence_note(container))
+        laptop = types.SimpleNamespace(state_source="default", claude_home=Path("/home/me/.claude"),
+                                       state_dir=Path("/home/me/.claude/skill-master"))
+        self.assertIsNone(sm.persistence_note(laptop))
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_REMOTE": "true"}):
+            explicit = types.SimpleNamespace(state_source="--state-dir", claude_home=Path("/root/.claude"),
+                                             state_dir=Path("/tmp/x"))
+            self.assertIsNone(sm.persistence_note(explicit))
 
 
 if __name__ == "__main__":

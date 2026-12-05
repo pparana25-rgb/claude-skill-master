@@ -239,6 +239,16 @@ def read_text(path):
         return ""
 
 
+def read_text_file(path, flag):
+    """The UTF-8 text of a file named by `flag` (--note-file, --query-file), BOM dropped, first 64 KB;
+    die() if it cannot be read. The file is left as it was."""
+    try:
+        with open(str(Path(path).expanduser()), encoding="utf-8-sig", errors="replace") as fh:
+            return fh.read(64 * 1024)
+    except OSError as e:
+        die("cannot read %s %s: %s" % (flag, path, e.strerror or e))
+
+
 def as_list(v):
     if v is None:
         return []
@@ -432,11 +442,13 @@ def read_jsonl(path, stats=None):
     return out
 
 
-def atomic_write(path, text, shared=False):
+def atomic_write(path, text, shared=False, newline="\n"):
+    """Write `text` to `path` through a temp file and os.replace. Each '\n' in text is written as `newline`
+    on every OS (no platform translation): '\r\n' keeps the line endings of a file that already has them."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=path.suffix)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
             fh.write(text)
         if shared and os.name == "posix":
             # mkstemp makes the file owner-only (0600), right for the state dir. A file others read too
@@ -1853,14 +1865,38 @@ def mcp_plugin(tool_name, plugin_names):
 # --------------------------------------------------------------------------- feedback
 
 def load_feedback(ctx, stats=None):
-    return read_jsonl(ctx.feedback_file, stats)
+    """Feedback records, each id once: a union merge of two machines' ledgers, or a conflict resolved by
+    keeping both sides, can leave a record twice. The ledger itself is never rewritten."""
+    seen, out = set(), []
+    for r in read_jsonl(ctx.feedback_file, stats):
+        rid = r.get("id")
+        if isinstance(rid, str) and rid:
+            if rid in seen:
+                continue
+            seen.add(rid)
+        out.append(r)
+    return out
 
 
-def feedback_by_skill(ctx):
+def feedback_by_skill(ctx, recs=None):
     out = defaultdict(Counter)
-    for r in load_feedback(ctx):
+    for r in load_feedback(ctx) if recs is None else recs:
         out[str(r.get("skill"))][str(r.get("verdict"))] += 1
     return out
+
+
+def negative_sessions(recs):
+    """skill -> how many independent sources its negative reports come from: distinct session ids, with
+    every report that has no session id counted together as one."""
+    out = defaultdict(set)
+    for r in recs:
+        if str(r.get("verdict")) in NEGATIVE:
+            out[str(r.get("skill"))].add(str(r.get("session") or ""))
+    return {k: len(v) for k, v in out.items()}
+
+
+def _sessions(n):
+    return "%d session%s" % (n, "" if n == 1 else "s")
 
 
 def cmd_feedback(ctx, a):
@@ -1874,7 +1910,11 @@ def cmd_feedback(ctx, a):
         if _hidden_in(skill) or re.search(r"[\"'`$\\]", skill):
             die("--skill must not hold line breaks, quotes, $, backticks, backslashes or control characters")
         skill = "none" if skill.lower() == "none" else skill
-        note = sanitize(sys.stdin.read() if a.stdin else (a.note or ""), 600)
+        if a.note_file and (a.stdin or a.note):
+            die("give the note one way: --note, --stdin or --note-file")
+        text = read_text_file(a.note_file, "--note-file") if a.note_file else (
+            sys.stdin.read() if a.stdin else (a.note or ""))
+        note = sanitize(text, 600)
         if not note and verdict != "helpful":
             die("a note is required: say what you tried, what went wrong, what was missing")
         known, bundled = None, False
@@ -1905,6 +1945,7 @@ def cmd_feedback(ctx, a):
         if bundled:
             warn = " (bundled Claude Code skill)"
         say("logged %s: %s %s -> %s%s", rec["id"], skill, verdict, ctx.feedback_file, warn)
+        warn_persistence(ctx)
         return 0
     fstats = {}
     recs = load_feedback(ctx, fstats)
@@ -1937,8 +1978,10 @@ def cmd_feedback(ctx, a):
         if str(r.get("ts", "")) >= s["last"]:
             s["last"], s["last_note"] = str(r.get("ts", "")), one_line(r.get("note"), 200)
     rows = sorted(agg.items(), key=lambda kv: (-sum(v for k, v in kv[1]["verdicts"].items() if k in NEGATIVE), kv[0]))
+    sources = negative_sessions(recs)
     if a.json:
-        print(json.dumps(clean_data({k: {"verdicts": dict(v["verdicts"]), "last": v["last"], "last_note": v["last_note"]}
+        print(json.dumps(clean_data({k: {"verdicts": dict(v["verdicts"]), "negative_sessions": sources.get(k, 0),
+                                         "last": v["last"], "last_note": v["last_note"]}
                                      for k, v in rows}), indent=2, ensure_ascii=False))
         return 0
     print(DATA_NOTICE)
@@ -1946,7 +1989,8 @@ def cmd_feedback(ctx, a):
         say("no feedback recorded (%s)", ctx.feedback_file)
     for k, v in rows:
         neg = sum(c for vk, c in v["verdicts"].items() if vk in NEGATIVE)
-        say("%-45s neg=%d %s | last %s: %s", k, neg, dict(v["verdicts"]), v["last"][:10], v["last_note"])
+        say("%-45s neg=%d%s %s | last %s: %s", k, neg, (" from " + _sessions(sources.get(k, 0))) if neg else "",
+            dict(v["verdicts"]), v["last"][:10], v["last_note"])
     return 0
 
 
@@ -2469,17 +2513,29 @@ def usage_stats(events, inv, days, counters=None):
     }
 
 
+USAGE_HINT = ("Narrow it with a smaller --days or, without --json, a smaller --top; or redirect it into a file in "
+              "snapshots/ in the state dir and read that in parts.")
+
+
 def cmd_usage(ctx, a):
     inv = build_inventory(ctx)
     info = {}
     events, added = collect_usage(ctx, a.days, record=not a.no_record, info=info)
+    if info["recorded"] and added:
+        warn_persistence(ctx)
     st = usage_stats(events, inv, a.days, read_claude_counters(ctx))
     st["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added,
                     "recorded": info["recorded"], "skipped_lines": info["skipped_lines"]}
     st["parse_health"] = info["parse_health"]
     if a.json:
-        print(json.dumps(clean_data(dict(st, notice=DATA_NOTICE)), indent=2, ensure_ascii=False))
+        emit_json(clean_data(dict(st, notice=DATA_NOTICE)), USAGE_HINT, ensure_ascii=False)
         return 0
+    with emitted(USAGE_HINT):
+        _print_usage(ctx, a, st, info, events, added)
+    return 0
+
+
+def _print_usage(ctx, a, st, info, events, added):
     print(DATA_NOTICE)
     say("Usage, last %d days: %d sessions. Evidence spans %s .. %s. Ledger: %d records (+%d now) at %s",
         a.days, st["window_sessions"], (st["evidence_from"] or "-")[:10], (st["evidence_to"] or "-")[:10],
@@ -2519,7 +2575,6 @@ def cmd_usage(ctx, a):
         say("\nBuilt-ins (not inventoried): %s", ", ".join("%s x%d" % kv for kv in st["builtin"].items()))
     if st["unresolved"]:
         say("Unresolved names: %s", ", ".join("%s x%d" % kv for kv in st["unresolved"].items()))
-    return 0
 
 
 # --------------------------------------------------------------------------- overlaps
@@ -2735,6 +2790,8 @@ def cmd_report(ctx, a):
     if a.save:
         snap = ctx.state_dir / "snapshots" / ("report-" + inv["generated"][:10] + ".json")
         atomic_write(snap, json.dumps(clean_data(report), indent=2, ensure_ascii=False) + "\n")
+    if a.save or (info["recorded"] and added):
+        warn_persistence(ctx)
     if a.plugin:
         report = _report_view(report, inv, us, cross, a.plugin)
         rows, fb = report["plugins"], report["feedback"]
@@ -2919,7 +2976,10 @@ def _why(q, why):
 
 
 def cmd_search(ctx, a):
-    query = (sys.stdin.read() if a.stdin else " ".join(a.query or [])).strip()
+    if a.query_file and (a.stdin or a.query):
+        die("give the query one way: words, --stdin or --query-file")
+    query = (read_text_file(a.query_file, "--query-file") if a.query_file else
+             sys.stdin.read() if a.stdin else " ".join(a.query or [])).strip()
     if not query:
         die("empty query: pass words or --stdin")
     inv = build_inventory(ctx)
@@ -2927,7 +2987,8 @@ def cmd_search(ctx, a):
     pool = [i for i in inv["items"] if i["kind"] in kinds and (a.include_disabled or i["enabled"])
             and (i["model_invocable"] or i["kind"] == "agent" or a.include_user_only)]
     q, hits = Index(pool).ranked(query, a.k)
-    fb = feedback_by_skill(ctx)
+    recs = load_feedback(ctx)
+    fb, sources = feedback_by_skill(ctx, recs), negative_sessions(recs)
     rows = []
     for s, idx, why in hits:
         it = pool[idx]
@@ -2935,7 +2996,8 @@ def cmd_search(ctx, a):
             "id": it["id"], "kind": it["kind"], "score": round(s, 2), "origin": it["origin"], "enabled": it["enabled"],
             "required": it.get("required", False), "matched": [t for t in q.weights if t in why["points"]],
             "why": _why(q, why), "description": it["description"], "when_to_use": it["when_to_use"],
-            "issues": it["issues"], "feedback": dict(fb.get(it["id"], {})), "path": it["path"],
+            "issues": it["issues"], "feedback": dict(fb.get(it["id"], {})),
+            "negative_sessions": sources.get(it["id"], 0), "path": it["path"],
         })
     if a.json:
         print(json.dumps(clean_data({"query": query, "pool": len(pool), "results": rows, "notice": DATA_NOTICE}),
@@ -2951,7 +3013,7 @@ def cmd_search(ctx, a):
         flags = []
         neg = sum(v for k, v in r["feedback"].items() if k in NEGATIVE)
         if neg:
-            flags.append("NEG-FEEDBACK x%d %s" % (neg, r["feedback"]))
+            flags.append("NEG-FEEDBACK x%d from %s %s" % (neg, _sessions(r["negative_sessions"]), r["feedback"]))
         if r["issues"]:
             flags.append("issues: " + "; ".join(r["issues"]))
         if not r["enabled"]:
@@ -2976,8 +3038,28 @@ def cmd_search(ctx, a):
     return 0
 
 
+def persistence_note(ctx):
+    """Why what this run writes to the state dir may not last, or None. A cloud container's own disk is
+    recycled; a checkout in a cloud session starts from a fresh clone each time, so it keeps changes only
+    once they are committed and pushed."""
+    if ctx.state_source == "default" and str(ctx.claude_home).startswith("/root"):
+        return ("note: state dir is inside this container; it is lost when a cloud container is recycled. "
+                "Attach the claude-skill-master repo (registry/) or set SKILL_MASTER_HOME to keep it.")
+    if ctx.state_source == "registry checkout" and os.environ.get("CLAUDE_CODE_REMOTE") == "true":
+        return ("note: the state dir %s is a checkout in a cloud session; what is written there survives only if "
+                "it is committed and pushed before the session ends." % ctx.state_dir)
+    return None
+
+
+def warn_persistence(ctx):
+    note = persistence_note(ctx)
+    if note:
+        print("skillmaster: " + clean(note), file=sys.stderr)
+
+
 def cmd_paths(ctx, a):
     files = transcript_files(ctx)
+    counters = claude_counters_file(ctx)
     info = {
         "claude_home": str(ctx.claude_home),
         "state_dir": str(ctx.state_dir),
@@ -2989,6 +3071,7 @@ def cmd_paths(ctx, a):
         "project_root": str(ctx.project_root),
         "transcripts_root": str(ctx.claude_home / "projects"),
         "transcript_files": len(files),
+        "claude_counters_file": {str(counters): counters.is_file()},
         "settings_files": {"%s:%s" % (k, p): p.is_file() for k, p in settings_sources(ctx)},
         "plugins_root": str(plugins_root(ctx)),
         "synced_plugins_root": str(ctx.claude_home / "plugins" / "synced"),
@@ -3004,9 +3087,9 @@ def cmd_paths(ctx, a):
                 say("  %-70s %s", kk, "exists" if vv else "-")
         else:
             say("%-20s %s", k + ":", v)
-    if ctx.state_source == "default" and str(ctx.claude_home).startswith("/root"):
-        print("note: state dir is inside this container; it is lost when a cloud container is recycled. "
-              "Attach the claude-skill-master repo (registry/) or set SKILL_MASTER_HOME to keep it.")
+    note = persistence_note(ctx)
+    if note:
+        say("%s", note)
     return 0
 
 
@@ -3102,14 +3185,16 @@ def cmd_project_disable(ctx, a):
     if raw is not None:
         # parse and diff the same text: Claude Code also reads settings saved with a BOM
         try:
-            before = decode_json_bytes(raw, bom="settings").replace("\r\n", "\n")
-            data = json.loads(before)
+            text = decode_json_bytes(raw, bom="settings")
+            data = json.loads(text.replace("\r\n", "\n"))
         except ValueError:
             data = None
         if not isinstance(data, dict):
             die("%s is not a JSON object; refusing to edit it" % target)
+        before = text.replace("\r\n", "\n")
+        newline = "\r\n" if "\r\n" in text else "\n"  # write the line endings back as the file had them
     else:
-        data, before = {}, ""
+        data, before, newline = {}, "", "\n"
     ep = data.get("enabledPlugins")
     if ep is None:
         ep = {}
@@ -3142,7 +3227,7 @@ def cmd_project_disable(ctx, a):
         with _settings_lock(target):  # a parallel run's write lands before this check, never after it
             if _read_bytes(target) != raw:
                 die("%s changed while this ran; nothing written. Run it again." % target)
-            atomic_write(target, after, shared=True)
+            atomic_write(target, after, shared=True, newline=newline)
         if _in_git_worktree(proj):
             say("written: %s  (commit it so every environment, cloud included, picks it up)", target)
         else:
@@ -3180,6 +3265,7 @@ def build_parser():
     p = sub.add_parser("search", help="full-text search for the right skill/agent")
     p.add_argument("query", nargs="*")
     p.add_argument("--stdin", action="store_true", help="read the query from stdin (safe for any text)")
+    p.add_argument("--query-file", metavar="PATH", help="read the query from this UTF-8 file (no shell quoting)")
     p.add_argument("-k", type=int, default=8)
     p.add_argument("--kind", choices=("skill", "agent", "all"), default="all")
     p.add_argument("--include-disabled", action="store_true")
@@ -3203,6 +3289,7 @@ def build_parser():
     p.add_argument("--verdict", help="|".join(VERDICTS))
     p.add_argument("--note")
     p.add_argument("--stdin", action="store_true", help="read the note from stdin")
+    p.add_argument("--note-file", metavar="PATH", help="add: read the note from this UTF-8 file (no shell quoting)")
     p.add_argument("--agent", default="")
     p.add_argument("--task", default="")
     p.add_argument("--since", type=int, help="only the last N days")
