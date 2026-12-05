@@ -2138,8 +2138,10 @@ def transcript_files(ctx, since_epoch=None):
     return sorted(out)
 
 
+# skipped_events and skipped_session_days are counted by collect_usage: events and markers it drops for want of
+# a usable time (none, before 1970, more than a day ahead, or past what a datetime holds)
 HEALTH_COUNTS = ("files", "unreadable_files", "lines", "bad_lines", "tool_calls", "events", "unrecognised_skill_calls",
-                 "session_days")
+                 "session_days", "skipped_events", "skipped_session_days")
 _TS_DAY_RE = re.compile(r'"timestamp"\s*:\s*"(\d{4}-\d{2}-\d{2})T')
 
 
@@ -2284,6 +2286,10 @@ def parse_health(h):
     if out["unrecognised_skill_calls"]:
         warnings.append("%d Skill call(s) without a recognisable skill name: the Skill tool's input may have "
                         "changed" % out["unrecognised_skill_calls"])
+    if out["skipped_events"] or out["skipped_session_days"]:
+        warnings.append("%d usage event(s) and %d session day(s) from transcripts skipped: their timestamp is "
+                        "missing, before 1970 or more than a day ahead (a wrong clock or a damaged transcript), so "
+                        "they are not counted or recorded" % (out["skipped_events"], out["skipped_session_days"]))
     out["warnings"] = warnings
     return out
 
@@ -2368,8 +2374,13 @@ def collect_usage(ctx, days, record=True, info=None):
     after cleanupPeriodDays (30 by default), so a short-window run must not leave older events
     unrecorded. `days` limits only what usage_stats reports."""
     info = {} if info is None else info
-    health, latest = {}, _latest()
-    fresh = [e for e in iter_transcript_events(transcript_files(ctx), health) if _event_time(e, latest)]
+    health, latest, fresh = {}, _latest(), []
+    for e in iter_transcript_events(transcript_files(ctx), health):
+        if _event_time(e, latest):
+            fresh.append(e)
+        else:  # never recorded: say so in parse_health
+            k = "skipped_session_days" if e.get("kind") == "session" else "skipped_events"
+            health[k] = health.get(k, 0) + 1
     info["parse_health"] = parse_health(health)
     stats = {}
     ledger = _read_ledger(ctx.usage_file, stats, latest)

@@ -928,6 +928,22 @@ class OutOfRangeValueTests(unittest.TestCase):
                 self.assertEqual(st["counters"]["skills"]["alpha:tdd"], {"lifetime_uses": 5, "last_used": None})
                 self.assertEqual(st["items"], [])
 
+    def test_transcript_events_without_a_usable_time_are_counted_and_reported(self):
+        # dropped before recording, they used to vanish: parse_health showed 3 events, 0 problems, no warning
+        self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, "9999-12-31T10:00:00Z", session="s9"),
+                           tool_use("Skill", {"skill": "alpha:tdd"}, "1969-12-31T10:00:00Z", session="s8"),
+                           tool_use("Skill", {"skill": "alpha:lint"}, ago(1))])
+        st = self.h.usage()
+        ph = st["parse_health"]
+        self.assertEqual((ph["events"], ph["session_days"]), (3, 3))
+        self.assertEqual((ph["skipped_events"], ph["skipped_session_days"]), (2, 2))
+        self.assertEqual(len(sm.read_jsonl(self.h.ledger)), 2, "the good event and its session marker")
+        warning = [w for w in ph["warnings"] if "skipped" in w]
+        self.assertEqual(len(warning), 1, ph["warnings"])
+        self.assertIn("2 usage event(s) and 2 session day(s)", warning[0])
+        self.assertIn("WARNING: " + warning[0], self.ok("usage", "--no-record"))
+        self.assertIn("WARNING: " + warning[0], self.ok("report", "--no-record"))
+
     def test_a_session_id_that_is_not_text_is_recorded_as_the_files_session(self):
         self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(1), session=["a"])])
         self.assertEqual([(r["id"], r["sessions"]) for r in self.h.usage()["items"]], [("alpha:tdd", 1)])
