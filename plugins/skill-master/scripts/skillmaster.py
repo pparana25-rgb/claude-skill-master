@@ -826,6 +826,7 @@ def load_plugin(root, origin, extra):
         "origin": origin,
         "enabled": enabled,
         "enabled_reason": "",
+        "required": False,
         "_default_enabled": pj.get("defaultEnabled") is not False,
         "version": text_of(pj.get("version")),
         "description": one_line(pj.get("description") or extra.get("catalog_description") or ""),
@@ -833,6 +834,7 @@ def load_plugin(root, origin, extra):
         "updated_at": extra.get("updated_at"),
         "marketplace": extra.get("marketplace"),
         "scope": extra.get("scope"),
+        "project_path": extra.get("project_path"),
         "hooks": hooks,
         "mcp_servers": mcp,
         "counts": dict(Counter(i["kind"] for i in items)),
@@ -842,10 +844,10 @@ def load_plugin(root, origin, extra):
     }
 
 
-def _set_state(p, enabled, reason):
-    p["enabled"], p["enabled_reason"] = bool(enabled), reason
+def _set_state(p, enabled, reason, required=False):
+    p["enabled"], p["enabled_reason"], p["required"] = bool(enabled), reason, bool(required)
     for it in p["items"]:
-        it["enabled"] = p["enabled"]
+        it["enabled"], it["required"] = p["enabled"], p["required"]
 
 
 def _settings_state(settings, p, default, default_reason):
@@ -853,6 +855,91 @@ def _settings_state(settings, p, default, default_reason):
     if v is not None:
         return v[0], "enabledPlugins %s in %s settings" % ("true" if v[0] else "false", v[1])
     return default, default_reason
+
+
+def _manifest_default(p):
+    """The default of a plugin that no settings file names: its plugin.json defaultEnabled (skills-dir and
+    synced plugins; code.claude.com/docs/en/plugins/loading.md, the origin table)."""
+    if p["_default_enabled"]:
+        return True, "on by default"
+    return False, "defaultEnabled false in its plugin.json"
+
+
+def _same_dir(a, b):
+    try:
+        ra, rb = Path(a).expanduser().resolve(), Path(b).expanduser().resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return os.path.normcase(str(ra)) == os.path.normcase(str(rb))
+
+
+def _record_covers(rec, ctx):
+    """Whether an installed_plugins.json record installs the plugin for this project. User and managed
+    installs cover every project; a project or local install covers only the project at its projectPath,
+    so other clones need their own install (code.claude.com/docs/en/plugins/loading.md#enabled-in-project-settings-but-not-installed)."""
+    if rec.get("scope") not in ("project", "local"):
+        return True
+    pp = rec.get("projectPath")
+    return isinstance(pp, str) and bool(pp) and _same_dir(pp, ctx.project_root)
+
+
+def _in_place_plugins(proot):
+    """plugin key -> directory for the relative-path plugins of marketplaces added from a local folder or
+    file. Claude Code loads these from the marketplace folder, with no install for the project
+    (code.claude.com/docs/en/plugins/loading.md#in-place-and-copied-plugins). The marketplace root is the
+    folder that holds .claude-plugin/ (code.claude.com/docs/en/plugins/marketplace-reference.md)."""
+    out = {}
+    km = load_json(proot / "known_marketplaces.json")
+    for mname, rec in (km.items() if isinstance(km, dict) else ()):
+        src = rec.get("source") if isinstance(rec, dict) else None
+        path = src.get("path") if isinstance(src, dict) else None
+        if not isinstance(path, str) or not path:
+            continue
+        path = Path(path).expanduser()
+        if src.get("source") == "directory":
+            root = path
+        elif src.get("source") == "file" and path.parent.name == ".claude-plugin":
+            root = path.parent.parent
+        else:
+            continue
+        m = load_json(root / ".claude-plugin" / "marketplace.json")
+        if not isinstance(m, dict) or not isinstance(m.get("plugins"), list):
+            continue
+        meta = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
+        bare_root = meta.get("pluginRoot") if isinstance(meta.get("pluginRoot"), str) else None
+        for entry in m["plugins"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                continue
+            s = entry.get("source")
+            if not isinstance(s, str) or ".." in s.replace("\\", "/").split("/"):
+                continue
+            if s == "." or s.startswith("./"):
+                d = root / s
+            elif bare_root and s and "/" not in s and "\\" not in s:
+                d = root / bare_root / s
+            else:
+                continue
+            if d.is_dir():
+                out[entry["name"] + "@" + str(mname)] = d
+    return out
+
+
+def _marketplace_state(settings, key, covered, in_place, installed_for):
+    """A marketplace plugin loads when the merged enabledPlugins value is true and it is installed for this
+    project. With no entry it stays off (code.claude.com/docs/en/settings-reference.md#enabledplugins). A
+    true from the user's own settings, local settings or managed settings makes Claude Code fetch it; a
+    true only in the project's .claude/settings.json does not (plugins/loading.md#enabled-in-project-settings-but-not-installed)."""
+    v = settings.enabled.get(key)
+    if v is None or not v[0]:
+        reason = ("enabledPlugins false in %s settings" % v[1]) if v else \
+            "no enabledPlugins entry; a marketplace plugin stays off until a settings file sets it true"
+        if not covered and not in_place and installed_for:
+            reason += "; installed only for %s" % installed_for
+        return False, reason
+    if covered or in_place or (settings.true_in.get(key, set()) - {"project"}):
+        return True, "enabledPlugins true in %s settings" % v[1]
+    return False, ("on in the project's settings but not installed for this project (installed for %s); "
+                   "`claude plugin install %s --scope project` would load it" % (installed_for or "another project", key))
 
 
 def discover_plugins(ctx, settings):
@@ -863,58 +950,75 @@ def discover_plugins(ctx, settings):
         for acct in sorted(synced.iterdir()):
             if not acct.is_dir():
                 continue
-            man = load_json(acct / "manifest.json") or {}
-            mf = {p.get("name"): p for p in man.get("plugins", []) if isinstance(p, dict)}
+            man = load_json(acct / "manifest.json")
+            rows = [r for r in as_list(man.get("plugins") if isinstance(man, dict) else None) if isinstance(r, dict)]
+            by_name = {r.get("name"): r for r in rows}
+            by_id = {r.get("pluginId"): r for r in rows if r.get("pluginId")}
             for d in sorted(acct.iterdir()):
                 if d.is_dir() and (d / ".claude-plugin" / "plugin.json").is_file():
-                    meta = load_json(acct / (d.name + ".meta.json")) or {}
-                    m = mf.get(d.name, {})
+                    meta = load_json(acct / (d.name + ".meta.json"))
+                    meta = meta if isinstance(meta, dict) else {}
+                    m = by_name.get(d.name) or by_id.get(meta.get("server_plugin_id")) or {}
                     p = load_plugin(d, "synced", {
                         "updated_at": m.get("updatedAt"),
                         "marketplace": meta.get("marketplace_name") or m.get("marketplaceName"),
                         "catalog_description": m.get("description"),
                     })
+                    # A plugin the organization marks as required on claude.ai loads even when settings turn
+                    # it off (code.claude.com/docs/en/plugins/loading.md#control-which-synced-plugins-load).
+                    required = "required" in (meta.get("installation_preference"), m.get("installationPreference"))
                     if sync_off:
-                        _set_state(p, False, "syncClaudeAiPlugins false in %s settings" % sync_off)
+                        _set_state(p, False, "syncClaudeAiPlugins false in %s settings" % sync_off, required)
+                    elif required:
+                        _set_state(p, True, "required by your organization on claude.ai", True)
                     else:
-                        _set_state(p, *_settings_state(settings, p, True, "on by default"))
+                        _set_state(p, *_settings_state(settings, p, *_manifest_default(p)))
                     plugins.append(p)
-    entries = []
     proot = plugins_root(ctx)
+    in_place = _in_place_plugins(proot)
+    records = {}  # plugin key -> install records, in file order
     ip = load_json(proot / "installed_plugins.json")
     if isinstance(ip, dict) and isinstance(ip.get("plugins"), dict):
         for key, val in ip["plugins"].items():
-            for e in as_list(val):
-                if isinstance(e, dict) and e.get("installPath"):
-                    entries.append((key, e))
-    for key, e in entries:
-        d = Path(e["installPath"]).expanduser()
-        if d.is_dir():
-            origin = key.split("@", 1)[1] if "@" in key else "marketplace"
-            p = load_plugin(d, origin, {
-                "updated_at": e.get("lastUpdated") or e.get("installedAt"),
-                "scope": e.get("scope"),
-                "marketplace": origin,
-            })
-            _set_state(p, *_settings_state(settings, p, True, "on by default"))
-            plugins.append(p)
+            recs = [e for e in as_list(val) if isinstance(e, dict) and isinstance(e.get("installPath"), str) and e["installPath"]]
+            if recs:
+                records[str(key)] = recs
+    for key in list(records) + sorted(k for k in in_place if k not in records and settings.enabled.get(k, (False,))[0]):
+        recs = records.get(key, [])
+        covering = [e for e in recs if _record_covers(e, ctx)]
+        rec = (covering or recs or [{}])[0]
+        d = in_place.get(key) or Path(rec["installPath"]).expanduser()  # in-place keys may have no record
+        if not d.is_dir():
+            continue
+        origin = key.split("@", 1)[1] if "@" in key else "marketplace"
+        p = load_plugin(d, origin, {
+            "key": key,
+            "updated_at": rec.get("lastUpdated") or rec.get("installedAt"),
+            "scope": rec.get("scope"),
+            "project_path": rec.get("projectPath"),
+            "marketplace": origin,
+        })
+        installed_for = None if covering else ", ".join(sorted({str(e.get("projectPath")) for e in recs if e.get("projectPath")}))
+        _set_state(p, *_marketplace_state(settings, key, bool(covering), key in in_place, installed_for))
+        plugins.append(p)
     cache = proot / "cache"
-    if not entries and cache.is_dir():  # older layouts: cache/<marketplace>/<plugin>/<version>/
+    if not records and cache.is_dir():  # older layouts: cache/<marketplace>/<plugin>/<version>/
         for pdir in sorted(cache.glob("*/*")):
             if not pdir.is_dir():
                 continue
             vers = [v for v in pdir.iterdir() if v.is_dir() and (v / ".claude-plugin" / "plugin.json").is_file()]
             if vers:
                 v = max(vers, key=lambda x: x.stat().st_mtime)
-                p = load_plugin(v, pdir.parent.name, {"marketplace": pdir.parent.name})
-                _set_state(p, *_settings_state(settings, p, True, "on by default"))
+                p = load_plugin(v, pdir.parent.name, {"key": pdir.name + "@" + pdir.parent.name,
+                                                      "marketplace": pdir.parent.name})
+                _set_state(p, *_marketplace_state(settings, p["key"], True, False, None))
                 plugins.append(p)
     skills_root = ctx.claude_home / "skills"
     if skills_root.is_dir():
         for d in sorted(skills_root.iterdir()):
             if d.is_dir() and d.name != "synced" and (d / ".claude-plugin" / "plugin.json").is_file():
                 p = load_plugin(d, "skills-dir", {})
-                _set_state(p, *_settings_state(settings, p, True, "on by default"))
+                _set_state(p, *_settings_state(settings, p, *_manifest_default(p)))
                 plugins.append(p)
     uniq, seen = [], set()
     for p in plugins:
@@ -1565,6 +1669,8 @@ def cmd_report(ctx, a):
             "plugin": p["name"],
             "key": p["key"],
             "enabled": p["enabled"],
+            "enabled_reason": p["enabled_reason"],
+            "required": p["required"],
             "skills": p["counts"].get("skill", 0),
             "commands": p["counts"].get("command", 0),
             "agents": p["counts"].get("agent", 0),
@@ -1698,7 +1804,7 @@ def cmd_search(ctx, a):
         it = pool[idx]
         rows.append({
             "id": it["id"], "kind": it["kind"], "score": round(s, 2), "origin": it["origin"], "enabled": it["enabled"],
-            "matched": hit, "description": it["description"], "when_to_use": it["when_to_use"],
+            "required": it.get("required", False), "matched": hit, "description": it["description"], "when_to_use": it["when_to_use"],
             "issues": it["issues"], "feedback": dict(fb.get(it["id"], {})), "path": it["path"],
         })
     if a.json:

@@ -201,5 +201,179 @@ class PluginCacheDirTests(Home):
         self.assertEqual(keys, {"alpha@synced"})
 
 
+class MarketplaceStateTests(Home):
+    """A marketplace plugin with no enabledPlugins entry stays off (settings-reference.md, enabledPlugins).
+    A project or local install covers only its own project; user and managed installs cover every
+    project (discover-plugins.md, 'Choose an install scope'). A true in the project's own settings does
+    not install the plugin ('Enabled in project settings but not installed'); a true in the user's own
+    settings, local settings or managed settings makes Claude Code fetch and load it (plugins/loading.md)."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = self.base / "other-project"
+        self.other.mkdir()
+
+    def test_no_enabled_plugins_entry_means_off(self):
+        self.marketplace("tool@mkt")
+        p = self.plugins()["tool@mkt"]
+        self.assertFalse(p["enabled"])
+        self.assertIn("no enabledPlugins entry", p["enabled_reason"])
+        self.assertEqual(self.search("does", "one", "thing"), [])
+        self.settings("user", {"enabledPlugins": {"tool@mkt": True}})
+        self.assertTrue(self.plugins()["tool@mkt"]["enabled"])
+        self.settings("local", {"enabledPlugins": {"tool@mkt": False}})
+        self.assertFalse(self.plugins()["tool@mkt"]["enabled"], "local outranks user")
+
+    def test_a_project_install_for_another_project_is_off_here(self):
+        self.marketplace("tool@mkt", [{"scope": "project", "projectPath": str(self.other)}])
+        self.settings("project", {"enabledPlugins": {"tool@mkt": True}}, project=self.other)
+        self.assertTrue(self.plugins(self.other)["tool@mkt"]["enabled"], "on in its own project")
+        p = self.plugins()["tool@mkt"]
+        self.assertFalse(p["enabled"], "nothing enables it here")
+        self.assertEqual((p["scope"], p["project_path"]), ("project", str(self.other)))
+
+    def test_repo_settings_alone_do_not_install_it_here(self):
+        self.marketplace("tool@mkt", [{"scope": "project", "projectPath": str(self.other)}])
+        self.settings("project", {"enabledPlugins": {"tool@mkt": True}})
+        p = self.plugins()["tool@mkt"]
+        self.assertFalse(p["enabled"])
+        self.assertIn("not installed for this project", p["enabled_reason"])
+        self.assertIn("claude plugin install tool@mkt --scope project", p["enabled_reason"])
+
+    def test_the_users_own_true_loads_it_without_a_record_for_this_project(self):
+        self.marketplace("tool@mkt", [{"scope": "project", "projectPath": str(self.other)}])
+        for scope in ("user", "local", "managed"):
+            with self.subTest(scope=scope):
+                self.settings(scope, {"enabledPlugins": {"tool@mkt": True}})
+                self.assertTrue(self.plugins()["tool@mkt"]["enabled"])
+                self.settings(scope, {})
+
+    def test_a_local_install_counts_only_in_its_own_project(self):
+        self.marketplace("tool@mkt", [{"scope": "local", "projectPath": str(self.other / "sub" / "..")}])
+        self.settings("local", {"enabledPlugins": {"tool@mkt": True}}, project=self.other)
+        self.assertTrue(self.plugins(self.other)["tool@mkt"]["enabled"], "projectPath is compared resolved")
+        self.assertFalse(self.plugins()["tool@mkt"]["enabled"])
+
+    def test_one_row_per_key_from_the_record_that_covers_this_project(self):
+        here = self.marketplace("tool@mkt", [{"scope": "project", "projectPath": str(self.project)}],
+                                root=self.home / "plugins" / "cache" / "mkt" / "tool" / "2.0.0")
+        elsewhere = self.base / "cache-other" / "tool" / "1.0.0"
+        self.plugin(elsewhere, "tool")
+        ip = self.home / "plugins" / "installed_plugins.json"
+        data = json.loads(ip.read_text(encoding="utf-8"))
+        data["plugins"]["tool@mkt"].insert(0, {"scope": "project", "projectPath": str(self.other),
+                                               "installPath": str(elsewhere), "version": "1.0.0"})
+        wj(ip, data)
+        self.settings("project", {"enabledPlugins": {"tool@mkt": True}})
+        rows = [p for p in self.inv()["plugins"] if p["key"] == "tool@mkt"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["path"], str(here))
+        self.assertTrue(rows[0]["enabled"])
+
+    def test_the_enable_key_is_the_marketplace_entry_name(self):
+        # enabledPlugins uses the entry name; components use the manifest name (manifest-reference.md).
+        self.marketplace("short@mkt", name="long-name")
+        self.settings("user", {"enabledPlugins": {"short@mkt": True}})
+        p = self.plugins()["short@mkt"]
+        self.assertTrue(p["enabled"])
+        self.assertEqual(p["name"], "long-name")
+        self.assertIn("long-name:s", self.items())
+
+    def test_a_plugin_from_a_local_folder_marketplace_loads_in_place(self):
+        # A relative-path plugin of a marketplace added from a local folder loads in place, with no
+        # install for this project (plugins/loading.md, 'In-place and copied plugins').
+        market = self.base / "market"
+        wj(market / ".claude-plugin" / "marketplace.json",
+           {"name": "mkt", "plugins": [{"name": "tool", "source": "./plugins/tool"}]})
+        live = self.plugin(market / "plugins" / "tool", "tool", skills=("fresh",))
+        wj(self.home / "plugins" / "known_marketplaces.json",
+           {"mkt": {"source": {"source": "directory", "path": str(market)}, "installLocation": str(market)}})
+        self.marketplace("tool@mkt", [{"scope": "project", "projectPath": str(self.other)}], skills=("stale",))
+        self.settings("project", {"enabledPlugins": {"tool@mkt": True}})
+        p = self.plugins()["tool@mkt"]
+        self.assertTrue(p["enabled"])
+        self.assertEqual(p["path"], str(live))
+        self.assertIn("tool:fresh", self.items())
+
+    def test_a_local_folder_marketplace_plugin_needs_no_install_record(self):
+        # A file source counts when the file sits in <root>/.claude-plugin/; a bare source name resolves
+        # under metadata.pluginRoot (marketplace-reference.md, 'Relative path plugin source').
+        market = self.base / "market"
+        wj(market / ".claude-plugin" / "marketplace.json",
+           {"name": "mkt", "metadata": {"pluginRoot": "./plugins"}, "plugins": [{"name": "tool", "source": "tool"}]})
+        live = self.plugin(market / "plugins" / "tool", "tool")
+        for kind, path in (("directory", market), ("file", market / ".claude-plugin" / "marketplace.json")):
+            with self.subTest(source=kind):
+                wj(self.home / "plugins" / "known_marketplaces.json",
+                   {"mkt": {"source": {"source": kind, "path": str(path)}, "installLocation": str(path)}})
+                self.assertNotIn("tool@mkt", self.plugins(), "not loaded while nothing enables it")
+                self.settings("project", {"enabledPlugins": {"tool@mkt": True}})
+                p = self.plugins()["tool@mkt"]
+                self.assertTrue(p["enabled"])
+                self.assertEqual(p["path"], str(live))
+                self.settings("project", {})
+
+    def test_an_old_cache_layout_is_keyed_by_entry_name_and_off_without_an_entry(self):
+        # cache/<marketplace>/<entry name>/<version>/ (plugins/loading.md, 'Find plugins on disk')
+        self.plugin(self.home / "plugins" / "cache" / "mkt" / "short" / "1.0.0", "long-name")
+        self.assertFalse(self.plugins()["short@mkt"]["enabled"])
+        self.settings("user", {"enabledPlugins": {"short@mkt": True}})
+        self.assertTrue(self.plugins()["short@mkt"]["enabled"])
+
+
+class DefaultEnabledTests(Home):
+    """@skills-dir: the manifest's defaultEnabled unless a settings file sets the key; @synced: on unless
+    defaultEnabled is false or a settings file sets it false (plugins/loading.md, origin table)."""
+
+    def test_skills_dir_plugin_with_default_enabled_false_is_off(self):
+        self.skills_dir("quiet", manifest={"defaultEnabled": False})
+        p = self.plugins()["quiet@skills-dir"]
+        self.assertFalse(p["enabled"])
+        self.assertIn("defaultEnabled", p["enabled_reason"])
+        self.settings("user", {"enabledPlugins": {"quiet@skills-dir": True}})
+        self.assertTrue(self.plugins()["quiet@skills-dir"]["enabled"])
+
+    def test_synced_plugin_with_default_enabled_false_is_off(self):
+        self.synced("quiet", manifest={"defaultEnabled": False})
+        self.synced("loud")
+        ps = self.plugins()
+        self.assertFalse(ps["quiet@synced"]["enabled"])
+        self.assertTrue(ps["loud@synced"]["enabled"])
+        self.settings("user", {"enabledPlugins": {"quiet@synced": True}})
+        self.assertTrue(self.plugins()["quiet@synced"]["enabled"])
+
+
+class RequiredPluginTests(Home):
+    """A plugin the organization marks as required on claude.ai loads even when settings turn it off
+    (plugins/loading.md, 'Control which synced plugins load')."""
+
+    def test_required_in_the_sidecar_stays_on(self):
+        self.synced("req", meta={"installation_preference": "required"}, manifest={"defaultEnabled": False})
+        self.synced("opt", meta={"installation_preference": "available"})
+        self.settings("user", {"enabledPlugins": {"req@synced": False, "opt@synced": False}})
+        ps = self.plugins()
+        self.assertTrue(ps["req@synced"]["enabled"])
+        self.assertTrue(ps["req@synced"]["required"])
+        self.assertIn("required", ps["req@synced"]["enabled_reason"])
+        self.assertFalse(ps["opt@synced"]["enabled"])
+        self.assertFalse(ps["opt@synced"]["required"])
+
+    def test_required_in_the_account_manifest_row(self):
+        self.synced("req", row={"installationPreference": "required"})
+        self.settings("project", {"enabledPlugins": {"req@synced": False}})
+        p = self.plugins()["req@synced"]
+        self.assertTrue(p["required"])
+        self.assertTrue(p["enabled"])
+
+    def test_required_shows_in_inventory_and_report_json(self):
+        self.synced("req", meta={"installation_preference": "required"})
+        code, out, err = self.cli("inventory", "--json")
+        self.assertTrue({p["key"]: p for p in json.loads(out)["plugins"]}["req@synced"]["required"])
+        code, out, err = self.cli("report", "--json", "--no-record")
+        row = {r["key"]: r for r in json.loads(out)["plugins"]}["req@synced"]
+        self.assertTrue(row["required"])
+        self.assertTrue(row["enabled"])
+
+
 if __name__ == "__main__":
     unittest.main()
