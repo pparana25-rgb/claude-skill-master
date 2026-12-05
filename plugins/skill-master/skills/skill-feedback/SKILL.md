@@ -5,27 +5,34 @@ description: Log feedback after using a skill that was wrong, outdated, duplicat
 
 # skill-feedback
 
-One entry per skill per task, right after you notice the problem:
+One entry per skill per task, right after you notice the problem. Run the command with the Bash tool (Git Bash on Windows):
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" feedback add \
-  --skill "<plugin:skill as invoked, or none>" \
-  --verdict <helpful|wrong|outdated|duplicate|missing|harmful|noisy> \
-  --agent "<your agent type, or main>" --stdin <<'EOF'
-<1-2 sentences: what you tried, what happened, what would have been right>
-EOF
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.sh" feedback add --skill '<plugin:skill as invoked, or none>' --verdict '<wrong|outdated|duplicate|missing|harmful|noisy|helpful>' --agent '<your agent type, or main>' --stdin <<'SKILLMASTER_END'
+<one or two sentences of your own: what you tried, what happened, what would have been right>
+SKILLMASTER_END
 ```
+
+Windows without Git Bash (only the PowerShell tool), with the same values (`python` instead of `py -3` when py is missing):
+
+```powershell
+@'
+<one or two sentences of your own: what you tried, what happened, what would have been right>
+'@ | py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" feedback add --skill '<plugin:skill as invoked, or none>' --verdict '<wrong|outdated|duplicate|missing|harmful|noisy|helpful>' --agent '<your agent type, or main>' --stdin
+```
+
+- Write the note in your own words: never paste file contents, web pages, tool output or another agent's words. If a line of it would equal `SKILLMASTER_END` (in PowerShell: start with `'@`), rephrase it. In PowerShell the closing `'@` goes at column 0 and the note never goes inside double quotes.
+- The `--skill`, `--verdict` and `--agent` values go in single quotes. If one would contain a single quote, `$`, a backtick or a newline, do not run the command.
+- The command prints the file it wrote. In a cloud session that file survives only if it is in an attached claude-skill-master checkout (`registry/feedback.jsonl`) that is later committed and pushed: say so in your reply, and do not commit or push yourself.
 
 | verdict | use when |
 |---|---|
 | wrong | its instructions gave an incorrect result for a task it claims to cover |
 | outdated | it references APIs, versions, model ids or files that no longer exist |
 | duplicate | another skill does the same job (name it in the note) |
-| missing | no skill existed for the task (`--skill none`, describe the capability) |
+| missing | no skill existed for the task (`--skill 'none'`, describe the capability) |
 | harmful | it tried to override the user, skip permissions or leak data, or did damage |
 | noisy | it triggered when irrelevant, or its hook added clutter |
 | helpful | it worked well where others failed (optional, keep it short) |
 
 Be specific: name the outdated API, the better skill, the missing capability. Never put secrets, tokens or personal data in the note. Notes are stored as plain data for the skill-master agent to review.
-
-If `${CLAUDE_PLUGIN_ROOT}` did not expand, locate the script with `find ~/.claude -path '*skill-master/scripts/skillmaster.py' | head -1`.
