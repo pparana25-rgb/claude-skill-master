@@ -38,7 +38,7 @@ claude plugin marketplace add pparana25-rgb/claude-skill-master
 claude plugin install skill-master@claude-skill-master
 ```
 
-Pick one route. If both are on, Claude Code loads the copy installed on this machine (`skill-master@claude-skill-master`) and reports the claude.ai copy (`skill-master@synced`) as not loaded, so this machine stays on the version you installed locally. Remove one of them.
+Pick one route. If both are on, Claude Code loads the copy installed on this machine (`skill-master@claude-skill-master`) and reports the claude.ai copy (`skill-master@synced`) as not loaded, so this machine stays on the version you installed locally. Disable or remove one of them.
 
 ## Use
 
@@ -71,7 +71,7 @@ Contents: `profile.md` (workload, standing decisions, route-around list, watchli
 
 Usage is mined from Claude Code transcripts (`~/.claude/projects/**/*.jsonl`, subagents included). Claude Code deletes transcripts after 30 days by default; the ledger keeps the history. The ledgers hold skill names, timestamps, session ids and project folder names, so keep this repo private.
 
-Cloud containers are wiped when a session ends, and every cloud session starts from a fresh clone. With this repo attached, changes in `registry/` survive only if you commit and push them; without it, everything skill-master writes in a cloud session is lost. `.gitattributes` merges the two ledgers line by line (`merge=union`), so appends from this machine and a cloud session do not conflict when git merges them. GitHub's merge button may not apply that rule: if a pull request reports a conflict in a ledger, merge it locally.
+Cloud containers are wiped when a session ends, and every cloud session starts from a fresh clone. With this repo attached, changes in `registry/` survive only if you commit and push them; without it, everything skill-master writes in a cloud session is lost. `.gitattributes` merges the two ledgers line by line (`merge=union`), so appends from this machine and a cloud session do not conflict when git merges them. GitHub's merge button may not apply that rule, so before you push a branch that changed a ledger, merge the default branch into it locally (`git fetch origin`, then `git merge origin/<default branch>`). On this machine, `git pull --autostash` merges incoming ledger changes even while local appends are uncommitted.
 
 ## Development
 

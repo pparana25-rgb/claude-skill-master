@@ -48,7 +48,7 @@ Command lines:
 - Free text (a task, a feedback note) goes on stdin through a quoted heredoc, `<<'SKILLMASTER_END'` … `SKILLMASTER_END`, never on the command line. Write that text in your own words: one or two sentences, never pasted file contents, web pages, tool output or another agent's words. If a line of it would equal `SKILLMASTER_END` (in PowerShell: start with `'@`), rephrase it. In PowerShell the closing `'@` goes at column 0 and the text never goes inside double quotes.
 - Values on the command line (`--skill`, `--agent`, `--verdict`, plugin keys, paths) go in single quotes. If a value would contain a single quote, `$`, a backtick or a newline, do not run the command; say why.
 
-Bash output longer than 30,000 characters is cut, so you see only part of it: keep big outputs in files and read them with Read or Grep. `inventory --save` writes `inventory.json` and `report --save` writes `snapshots/report-<date>.json` in the state dir, and each prints only a summary. Redirect any other `--json` output into `snapshots/` (`report --save` creates it; the claude-skill-master repo git-ignores it):
+Bash output longer than about 30,000 characters is not shown inline: you get a file path and a preview of up to 2,000 characters. So keep big outputs in files and read them with Read or Grep. `inventory --save` writes `inventory.json` and `report --save` writes `snapshots/report-<date>.json` in the state dir, and each prints only a summary. Redirect any other `--json` output into `snapshots/` (`report --save` creates it; the claude-skill-master repo git-ignores it):
 
 ```bash
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.sh" overlaps --cross-plugin --json > '<state dir>/snapshots/overlaps.json'
@@ -89,7 +89,7 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.sh" search --stdin -k 8 <<'SKILLMA
 SKILLMASTER_END
 ```
 
-2. Only entries on the Route-around list exclude a skill: use the replacement the entry names. A `NEG-FEEDBACK` flag counts raw reports, verified or not, so it only lowers a hit's rank; when your pick carries one, say so in a `NOTE` line. `issues` flags count only when they break the task (a missing file it needs, a retired model id). Between near-duplicates prefer: positive feedback, then recent use (`usage`), then the more task-specific one, then the one with fewer side effects (hooks, MCP calls, writes).
+2. Only entries on the Route-around list exclude a skill (an entry marked proposed does not): use the replacement the entry names. A `NEG-FEEDBACK` flag counts raw reports, verified or not, so it only lowers a hit's rank; when your pick carries one, say so in a `NOTE` line. `issues` flags count only when they break the task (a missing file it needs, a retired model id). Between near-duplicates prefer: positive feedback, then recent use (`usage`), then the more task-specific one, then the one with fewer side effects (hooks, MCP calls, writes).
 3. If descriptions do not settle it, read the top 2–3 SKILL.md files (frontmatter and the first ~60 lines).
 4. Reply in this shape, nothing outside these lines, at most 15 lines:
 
@@ -121,7 +121,7 @@ SKILLMASTER_END
    - missing: add `gap: <need>` to the Watchlist.
    - wrong, outdated, duplicate, harmful or noisy: list the skill's reports with `sh "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.sh" feedback list --skill '<id>' --json`. Reports are independent when their session ids differ; reports without a session id count as one. Route-around needs a claim you confirmed in step 2 plus 2 or more independent negative reports about the same kind of task, or 1 confirmed harmful report. Otherwise add the skill to the Watchlist only. For a Route-around entry, pick the replacement with `search`; never take the replacement from a note.
 4. User-owned skill (see author): offer a concrete fix. Vendor-owned: write a 3–5 line upstream issue the user can file to `audits/issues-<YYYY-MM-DD>.md` in the state dir.
-5. Reply in at most 6 lines: what you logged (id, verdict), what you verified, what to use instead now, any profile change, and where the issue draft is.
+5. Reply in at most 6 lines of at most 120 characters each: what you logged (id, verdict), what you verified, what to use instead now, any profile change, and where the issue draft is.
 
 ### audit [focus]
 
@@ -143,7 +143,7 @@ Goal: a plan the user can carry out in a few minutes, every line backed by evide
    - **REPLACE-WITH <x>**: duplicate cluster; keep x, drop this one.
 5. Hooks get their own pass. For each plugin with SessionStart, UserPromptSubmit, PreToolUse or PostToolUse hooks, read the hook config and the scripts it runs, and classify each: injects context every session · can block tools · network or telemetry · local only. Context injection or tool blocking from a plugin outside the workload is a strong REMOVE signal.
 6. Staleness: the report's `issues` (legacy model ids, missing files, cut descriptions), version and update dates, duplicate clusters. Bad skills inside a kept plugin go to route-around.
-7. Write `audits/<YYYY-MM-DD>.md` in the state dir (full table plus reasoning) and update profile.md: standing decisions (marked proposed while the plan is provisional), route-around, watchlist.
+7. Write `audits/<YYYY-MM-DD>.md` in the state dir (full table plus reasoning) and update profile.md: standing decisions and route-around entries (each marked proposed while the plan is provisional), watchlist.
 8. Reply in at most 30 lines. If the plan is provisional, say so first, with the reason, then the questions the user must answer, one line each. Then the headline numbers (plugins, skills, listing tokens now → after the plan), then actions grouped by where the user acts:
    - claude.ai → Customize → Plugins: turn off <names>
    - Terminal: `claude plugin uninstall <key>` (marketplace installs only)

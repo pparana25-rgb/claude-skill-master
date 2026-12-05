@@ -539,6 +539,15 @@ class NegativeFeedbackTests(unittest.TestCase):
         self.assertNotRegex(route, r"(?i)drop candidates[^.]*negative feedback")
         self.assertNotRegex(find, r"(?i)NEG-FEEDBACK[^.]*risky")
 
+    def test_proposed_route_around_entries_exclude_nothing(self):
+        # A provisional audit writes its route-around entries as proposed; only
+        # confirmed ones may steer route and find-skill away from a skill.
+        for name, text in (("route", norm(section(read(AGENT), "route:"))), ("find-skill", norm(read(FIND_SKILL)))):
+            with self.subTest(text=name):
+                self.assertRegex(text, r"(?i)marked proposed does not")
+        audit = norm(section(read(AGENT), "audit"))
+        self.assertRegex(audit, r"(?i)route-around entries \(each marked proposed while the plan is provisional\)")
+
     def test_feedback_mode_defines_confirmation(self):
         fb = norm(section(read(AGENT), "feedback:"))
         self.assertRegex(fb, r"(?i)independent when their session ids differ")
@@ -551,7 +560,7 @@ class NegativeFeedbackTests(unittest.TestCase):
     def test_feedback_reply_fits_its_limit(self):
         fb = norm(section(read(AGENT), "feedback:"))
         self.assertIn("audits/issues-<YYYY-MM-DD>.md", fb)
-        self.assertRegex(fb, r"(?i)reply in at most 6 lines")
+        self.assertRegex(fb, r"(?i)reply in at most 6 lines of at most 120 characters each")
         self.assertIn("--agent '<caller agent type, or main>'", fb)
 
 
@@ -605,6 +614,7 @@ class StateAndOutputTests(unittest.TestCase):
     def test_big_outputs_go_to_files(self):
         text = norm(read(AGENT))
         self.assertIn("30,000 characters", text)
+        self.assertIn("a preview of up to 2,000 characters", text)
         for needle in ("inventory --save", "report --save", "snapshots/", "Read or Grep"):
             self.assertIn(needle, text)
         redirects = [c for c, a in invocations(read(AGENT)) if "--json" in a and ">" in c]
@@ -637,6 +647,15 @@ class DocsTests(unittest.TestCase):
         self.assertRegex(text, r"(?i)reports the claude\.ai copy \(`skill-master@synced`\) as not loaded")
         self.assertIn("gh auth login", text)
         self.assertIn("known_hosts", text)
+        self.assertIn("Disable or remove one of them.", text)
+
+    def test_readme_explains_ledger_merges_outside_local_git(self):
+        # GitHub's merge button may ignore merge=union, and a plain pull aborts
+        # while local appends are uncommitted.
+        text = norm(read(README))
+        self.assertIn("merge=union", text)
+        self.assertRegex(text, r"(?i)GitHub's merge button may not apply that rule")
+        self.assertIn("git pull --autostash", text)
 
     def test_readme_requirements(self):
         self.assertIn("Python 3.8+; on Windows the launcher finds python or py -3", read(README))
