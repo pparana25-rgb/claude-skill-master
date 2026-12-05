@@ -153,10 +153,13 @@ def has_utf8_bom(path):
         return False
 
 
+MAX_FILE_CHARS = 256 * 1024  # a skill, command or agent file is parsed up to here; its size still counts in full
+
+
 def read_text(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            return fh.read()
+            return fh.read(MAX_FILE_CHARS)
     except OSError:
         return ""
 
@@ -407,7 +410,9 @@ def _scalar(v):
         return ""
     if v[0] in ("'", '"'):
         return _quoted(v)
-    v = re.sub(r"\s+#.*$", "", v)
+    m = re.search(r"\s#", v)  # a comment starts at whitespace + '#' (a search, not r"\s+#.*$": that is quadratic)
+    if m:
+        v = v[:m.start()].rstrip()
     low = v.lower()
     if low == "true":
         return True
@@ -671,10 +676,35 @@ def _md_files(path):
                   if p.is_file() and p.name.lower() != "readme.md" and not p.name.startswith("_"))
 
 
-_LINK_RE = re.compile(r"\]\((?!https?:|mailto:|#|/)([^)\s]+\.[A-Za-z0-9]{1,6})(?:#[^)]*)?\)")
+_LINK_RE = re.compile(r"\]\(([^()\s]*)\)")  # a markdown link's target; a pattern that backtracks is quadratic here
+_LINK_FILE_RE = re.compile(r"\.[A-Za-z0-9]{1,6}$")
 _VAR_PATH_RE = re.compile(r"\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/([\w./-]+\.[A-Za-z0-9]{1,6})")
 _FENCE_RE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")
-_CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_TICKS_RE = re.compile(r"`+")
+_HEADING_RE = re.compile(r"#{1,3}[ \t]")
+
+
+def _drop_code_spans(line):
+    """`line` with its inline code spans replaced by a space. A run of n backticks opens a span that the
+    next run of exactly n backticks closes (CommonMark); found in one pass, as a backtracking pattern is
+    quadratic on a long run of backticks."""
+    runs = [(m.start(), m.end()) for m in _TICKS_RE.finditer(line)]
+    if len(runs) < 2:
+        return line
+    nxt, last = [None] * len(runs), {}
+    for i in range(len(runs) - 1, -1, -1):
+        n = runs[i][1] - runs[i][0]
+        nxt[i], last[n] = last.get(n), i
+    out, pos, i = [], 0, 0
+    while i < len(runs):
+        j = nxt[i]
+        if j is None:
+            i += 1
+            continue
+        out.append(line[pos:runs[i][0]] + " ")
+        pos, i = runs[j][1], j + 1
+    out.append(line[pos:])
+    return "".join(out)
 
 
 def _prose(body):
@@ -686,10 +716,37 @@ def _prose(body):
             if m:
                 fence = m.group(1)
             else:
-                out.append(line)
+                out.append(_drop_code_spans(line))
         elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not line[m.end():].strip():
             fence = None
-    return _CODE_SPAN_RE.sub(" ", "".join(out))
+    return "".join(out)
+
+
+def _link_targets(text):
+    """Relative file paths that markdown links in `text` point to (web, mail, anchor and absolute links
+    left out), without their #fragment."""
+    for target in _LINK_RE.findall(text):
+        if target.startswith(("http:", "https:", "mailto:", "#", "/")):
+            continue
+        path = target.split("#", 1)[0]
+        if _LINK_FILE_RE.search(path):
+            yield path
+
+
+def _headings(body):
+    """The text of every level 1-3 ATX heading, line by line (the single pattern this replaces backtracked
+    cubically on a long run of spaces). A closing run of #s after a space is dropped, as in CommonMark."""
+    out = []
+    for line in body.splitlines():
+        if not _HEADING_RE.match(line):
+            continue
+        text = line.lstrip("#").strip(" \t")
+        closed = text.rstrip("#")
+        if closed != text and (not closed or closed[-1] in " \t"):
+            text = closed.rstrip(" \t")
+        if text:
+            out.append(text)
+    return out
 
 
 def _issues(path, body, desc, plugin_root):
@@ -704,7 +761,7 @@ def _issues(path, body, desc, plugin_root):
         base = plugin_root if (var == "CLAUDE_PLUGIN_ROOT" and plugin_root) else path.parent
         if not (base / rel).exists():
             missing.append(rel)
-    for rel in _LINK_RE.findall(_prose(body)):
+    for rel in _link_targets(_prose(body)):
         if "$" in rel or "{" in rel:
             continue
         if not (path.parent / rel).exists():
@@ -786,7 +843,7 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
         "listing_tokens": (int(round(listing_chars / 2.95)) + 3) if (model_invocable or kind == "agent") else 0,
         "_listing_chars": (len(sid) + 4 + min(text_chars, cap)) if (model_invocable and kind != "agent") else 0,
         "mtime": mtime,
-        "headings": [one_line(h, 80) for h in re.findall(r"^#{1,3}[ \t]+(.+?)[ \t]*#*[ \t]*$", body, re.M)[:15]],
+        "headings": [one_line(h, 80) for h in _headings(body)[:15]],
         "issues": issues,
         "_body": body[:2500],
     }

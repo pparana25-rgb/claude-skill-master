@@ -177,5 +177,54 @@ class HiddenCharacterTests(HostileHome):
         self.assertEqual([c for c in out if hidden(c, allow="\n")], [])
 
 
+class RegexTimeTests(Home):
+    """Every command parses every installed SKILL.md, agent and command file, so one hostile or generated
+    file must not stall them: headings, links, code spans and frontmatter comments are found in linear time."""
+
+    HEADING = "# a" + " " * 3000 + "b\n"            # the heading pattern backtracked cubically
+    LINKS = "](" + "a.b](" * 12000 + "\n"           # link targets: quadratic
+    TICKS = "`" * 30000 + "a\n"                      # inline code spans: quadratic
+    PLAIN = "a" + " " * 80000 + "b"                  # a frontmatter value before a comment cut: quadratic
+
+    def timed(self, f, *a):
+        t0 = time.time()
+        out = f(*a)
+        self.assertLess(time.time() - t0, 1.0, getattr(f, "__name__", f))
+        return out
+
+    def test_each_pattern_is_linear_on_adversarial_input(self):
+        self.assertEqual(self.timed(sm._headings, self.HEADING), ["a" + " " * 3000 + "b"])
+        self.timed(sm._issues, self.base / "SKILL.md", self.LINKS, "d", None)
+        self.timed(sm._prose, self.TICKS)
+        self.assertEqual(self.timed(sm._scalar, self.PLAIN), self.PLAIN)
+
+    def test_a_hostile_skill_file_does_not_stall_the_inventory(self):
+        w(self.home / "skills" / "slow" / "SKILL.md", "---\ndescription: %s\n---\n%s%s%s" % (
+            self.PLAIN, self.HEADING, self.LINKS, self.TICKS))
+        t0 = time.time()
+        code, out, err = self.cli("search", "--json", "slow")
+        self.assertLess(time.time() - t0, 1.0)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([r["id"] for r in json.loads(out)["results"]], ["slow"])
+
+    def test_a_huge_file_is_read_only_in_part(self):
+        big = self.home / "skills" / "big" / "SKILL.md"
+        w(big, "---\ndescription: Big file\n---\n# Big\n" + ("filler text " * 200000))  # 2.4 MB
+        self.assertEqual(len(sm.read_text(big)), sm.MAX_FILE_CHARS)
+        it = self.timed(lambda: {i["id"]: i for i in self.inv()["items"]}["big"])
+        self.assertEqual(it["description"], "Big file")
+        self.assertEqual(it["bytes"], big.stat().st_size, "size and cost still come from the whole file")
+
+    def test_parsing_still_finds_headings_links_and_comments(self):
+        body = ("## Setup ##\n### Use C#\n#### Too deep\n#Not a heading\n```\n# comment in code\n```\n"
+                "See [guide](missing-guide.md#intro), [site](https://x.invalid/a.md), [top](#top),\n"
+                "[abs](/etc/x.md), `[code](in-code.md)` and [ok](SKILL.md).\n")
+        self.assertEqual(sm._headings(body)[:2], ["Setup", "Use C#"])
+        w(self.base / "SKILL.md", "x")
+        self.assertEqual(sm._issues(self.base / "SKILL.md", body, "d", None), ["missing-files: missing-guide.md"])
+        self.assertEqual(sm._scalar("Use when: x  # trailing comment"), "Use when: x")
+        self.assertEqual(sm._scalar("a#b c"), "a#b c")
+
+
 if __name__ == "__main__":
     unittest.main()
