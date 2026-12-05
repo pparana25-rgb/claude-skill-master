@@ -606,6 +606,21 @@ class AuditSkillTests(unittest.TestCase):
             self.assertEqual(a[a.index("--project-dir") + 1], "<repo>")
         self.assertRegex(norm(text), r"(?i)only (?:when|after) the user approves")
 
+    def test_every_apply_line_follows_its_dry_run(self):
+        # The user sees the diff before anything is written, in each shell the prompts give a form for.
+        seen = set()
+        for path in PROMPTS + [README]:
+            cmds = invocations(read(path))
+            for i, (cmd, argv) in enumerate(cmds):
+                if "--apply" not in argv:
+                    continue
+                seen.add(cmd.split(" ", 1)[0])
+                with self.subTest(file=path.name, command=cmd):
+                    self.assertGreater(i, 0, "no dry run before it")
+                    self.assertEqual(cmds[i - 1][0], cmd.replace(" --apply", "", 1))
+                    self.assertEqual(cmds[i - 1][1], [a for a in argv if a != "--apply"])
+        self.assertEqual(seen, {"sh", "py"})  # the bash form and the PowerShell form
+
 
 class StateAndOutputTests(unittest.TestCase):
     def test_cloud_changes_need_commit_and_push(self):

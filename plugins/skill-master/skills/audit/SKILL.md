@@ -15,7 +15,14 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.sh" project-disable '<key>' ... --
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.sh" project-disable '<key>' ... --project-dir '<repo>' --apply
 ```
 
-Windows without Git Bash: `py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" project-disable '<key>' ... --project-dir '<repo>' --apply` (`python` when py is missing). Values go in single quotes; if one would contain a single quote, `$`, a backtick or a newline, do not run the command.
+Windows without Git Bash, the same pair with the PowerShell tool (`python` instead of `py -3` when py is missing):
+
+```powershell
+py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" project-disable '<key>' ... --project-dir '<repo>'
+py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" project-disable '<key>' ... --project-dir '<repo>' --apply
+```
+
+Values go in single quotes; if one would contain a single quote, `$`, a backtick or a newline, do not run the command.
 
 What it prints:
 - `no change:` the keys are already off; nothing was written.
