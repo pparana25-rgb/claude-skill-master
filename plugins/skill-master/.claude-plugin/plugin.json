@@ -1,0 +1,11 @@
+{
+  "name": "skill-master",
+  "version": "0.1.0",
+  "description": "Curates your Claude Code skill set: routes tasks to the right skill by full-text search, audits installed plugins (usage, overlap, listing cost, hooks), vets new skills, and collects feedback from agents.",
+  "author": {
+    "name": "pparana25-rgb"
+  },
+  "homepage": "https://github.com/pparana25-rgb/claude-skill-master",
+  "repository": "https://github.com/pparana25-rgb/claude-skill-master",
+  "keywords": ["skills", "plugins", "curation", "routing", "audit", "feedback"]
+}

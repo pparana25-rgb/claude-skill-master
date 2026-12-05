@@ -1,0 +1,7 @@
+# Shell scripts keep LF endings: a CRLF checkout (Git for Windows defaults to
+# core.autocrlf=true) breaks both sh and bash.
+*.sh text eol=lf
+
+# The append-only ledgers: a union merge keeps both sides' appended lines when
+# the laptop and a cloud session both wrote.
+registry/*.jsonl merge=union text eol=lf

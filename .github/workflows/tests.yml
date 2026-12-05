@@ -1,0 +1,54 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.12" }
+          - { os: ubuntu-22.04, python: "3.8" }
+          - { os: windows-latest, python: "3.8" }
+          - { os: windows-latest, python: "3.12" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Manifests are valid JSON
+        run: python -c "import json; [json.load(open(p, encoding='utf-8')) for p in ('.claude-plugin/marketplace.json', 'plugins/skill-master/.claude-plugin/plugin.json')]"
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      # The prompts run the CLI through this launcher, by its absolute path with forward slashes, with a
+      # heredoc on stdin, and rely on its exit status. On Windows, shell: bash is Git Bash. It runs even
+      # when a unit test failed, so a failure there cannot hide the launcher's result.
+      - name: Launcher runs the CLI
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          L="$(cygpath -m "$PWD" 2>/dev/null || pwd)/plugins/skill-master/scripts/skillmaster.sh"
+          S="$(cygpath -m "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")/sm"
+          sh "$L" --state-dir "$S" paths
+          sh "$L" --state-dir "$S" feedback add --skill none --verdict missing --stdin <<'SKILLMASTER_END'
+          CI round trip: café
+          SKILLMASTER_END
+          grep -q 'café' "$S/feedback.jsonl"
+          if sh "$L" --state-dir "$S" no-such-command; then exit 1; fi
+      # The prompts' form for Windows without Git Bash, in Windows PowerShell 5.1.
+      - name: CLI reads a here-string piped from Windows PowerShell
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          @'
+          review a pull request
+          '@ | python plugins/skill-master/scripts/skillmaster.py --state-dir "$env:RUNNER_TEMP\sm" search --stdin -k 3
