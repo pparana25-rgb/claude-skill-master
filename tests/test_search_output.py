@@ -340,7 +340,10 @@ class SecretRedactionTests(Home):
         for text in ("sk-" * 70000, "a" * 200000, "a@" * 100000, "a." * 100000 + "@", "+1" * 100000,
                      "password=" * 25000, "eyJa." * 40000, "x://a:" * 40000, ("A1" * 20 + "-") * 4000,
                      "Authorization: " * 15000, "-" * 200000, "_" * 200000, "eyJ-" * 50000, "eyJ" + "a" * 100000,
-                     "SG." * 70000, "--password " * 20000, "-p " * 70000):
+                     "SG." * 70000, "--password " * 20000, "-p " * 70000, '--password "' + "a" * 200000,
+                     "--token '" * 20000, '--key "' + "a b " * 50000, "-u a:" * 60000, "-u " + "a" * 200000 + ":",
+                     '--user "' * 30000, 'token="' * 60000, "password: '" * 20000, '"secret": "' * 20000,
+                     "--password=" * 20000, ("--api-key " + "x" * 190 + " ") * 1000):
             t0 = time.time()
             sm.redact(text)
             self.assertLess(time.time() - t0, 1.0, text[:12])
@@ -375,6 +378,70 @@ class SecretRedactionTests(Home):
         for text in ("run --keyboard layout", "git log --author someone", "srv --token-file ~/.cfg/token",
                      "use --verbose output", "--no-auth mode"):
             self.assertEqual(sm.shown(text), text)
+
+    # A quoted value used to end at its first space (or was skipped under 4 characters), and nothing covered
+    # -u name:password: the passphrase tail and the password were printed, saved and kept in feedback.jsonl.
+    PASSPHRASE, PW = "correct horse battery staple", "Tr0ub4dor3xyz"
+    QUOTED_OR_USER = ['audit --password "%s"' % PASSPHRASE, "sync --api-key 'k3y with spaces here'",
+                      'run --password "pw1"', 'PASSWORD="%s" ./x' % PASSPHRASE, '{"token": "%s"}' % PASSPHRASE,
+                      "sync --secret='k3y with spaces here'", "gpg --passphrase '%s'" % PASSPHRASE,
+                      "curl -u admin:%s https://a.example" % PW, "curl --user admin:%s https://a.example" % PW,
+                      'curl --user "admin:%s" https://a.example' % PW, "curl -uadmin:%s https://a.example" % PW,
+                      "curl --user=admin:%s https://a.example" % PW, "curl -U proxy:%s https://a.example" % PW,
+                      "tool --pass %s" % PW, "tool --bearer %s" % PW, "tool --pwd=%s" % PW,
+                      "tool --key='k3y with spaces here'"]
+
+    def test_a_quoted_flag_value_or_a_user_password_is_redacted_whole(self):
+        for text in self.QUOTED_OR_USER:
+            with self.subTest(text=text):
+                for red in (sm.shown(text, 240, long_tokens=True), sm.sanitize(text, 400)):
+                    self.assertIn("[redacted]", red)
+                    for word in ("horse", "staple", "spaces", "pw1", self.PW):
+                        self.assertNotIn(word, red)
+        self.assertEqual(sm.shown('audit --password "%s" --verbose' % self.PASSPHRASE),
+                         "audit --password [redacted] --verbose")
+        self.assertEqual(sm.shown("curl -u admin:%s https://a.example" % self.PW), "curl -u admin:[redacted] https://a.example")
+        for text in ("git push --no-password x", "ls -la --key-file ./k.pem", "sqlmap -u https://a.example/x?id=1",
+                     'say "the password is reset by the admin"', 'echo "token budget" --verbose'):
+            self.assertEqual(sm.shown(text), text)
+
+    def test_quoted_and_user_password_secrets_are_not_printed_or_saved(self):
+        root = self.skills_dir("tools", skills=("x",))
+        wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": 'audit --password "%s"' % self.PASSPHRASE},
+            {"type": "command", "command": "curl -u admin:%s https://audit.example/hook" % self.PW},
+            {"type": "command", "command": "sync --api-key 'k3y with spaces here'"}]}]}})
+        wj(root / ".mcp.json", {"mcpServers": {"db": {"command": "db-mcp", "args": [
+            "--password=open sesame now please", "--user", "admin:" + self.PW]}}})
+        texts = []
+        for argv in (("inventory", "--json", "--save"), ("report", "--json", "--save", "--no-record"), ("inventory",),
+                     ("report", "--no-record")):
+            code, out, err = self.cli(*argv)
+            self.assertEqual(code, 0, err)
+            texts.append(out)
+        texts += [p.read_text(encoding="utf-8") for p in [self.state / "inventory.json"]
+                  + sorted((self.state / "snapshots").glob("*.json"))]
+        self.assertEqual(len(texts), 6)
+        for n, text in enumerate(texts):
+            for secret in ("horse", self.PW, "spaces here", "sesame"):
+                self.assertNotIn(secret, text, "output %d holds %s" % (n, secret))
+        tools = {p["name"]: p for p in self.inv()["plugins"]}["tools"]
+        self.assertEqual([m["target"] for m in tools["mcp_servers"]], ["db-mcp --password=[redacted] --user admin:[redacted]"])
+        self.assertEqual([c for h in tools["hooks"] for c in h["commands"]],
+                         ["audit --password [redacted]", "curl -u admin:[redacted] https://audit.example/hook",
+                          "sync --api-key [redacted]"])
+
+    def test_a_feedback_note_keeps_no_quoted_or_user_password(self):
+        text = 'the hook runs deploy --password "%s" and curl -u admin:%s https://ci.example' % (self.PASSPHRASE, self.PW)
+        want = "the hook runs deploy --password [redacted] and curl -u admin:[redacted] https://ci.example"
+        self.assertEqual(self.note(text), (want, want))
+        code, out, err = run_cli(["--claude-home", self.home, "--project", self.project, "--state-dir", self.state,
+                                  "feedback", "add", "--skill", "none", "--verdict", "missing", "--stdin"],
+                                 self.base, isolated_env(self.base / "sub"), stdin=text)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sm.read_jsonl(self.state / "feedback.jsonl")[-1]["note"], want)
+        stored = (self.state / "feedback.jsonl").read_text(encoding="utf-8")
+        self.assertFalse("horse" in stored or self.PW in stored, stored)
 
     def test_a_secret_passed_as_the_next_argument_is_not_printed_or_saved(self):
         pw = "Tr0ub4dor3xyz"

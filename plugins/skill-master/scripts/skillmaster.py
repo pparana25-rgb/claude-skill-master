@@ -83,15 +83,24 @@ _URL_PASSWORD_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@]{1,64}:)
 _AUTH_HEADER_RE = re.compile(r"(?i)(\bauthorization[ \t]{0,3}[:=][ \t]{0,3}[\"']?(?:bearer|basic|token|digest)?[ \t]{0,3})"
                              r"([^\s\"']{6,})")
 _BEARER_RE = re.compile(r"(?i)(\bbearer[ \t]{1,3})([A-Za-z0-9._~+/-]{16,}=*)")
+# A secret's value: a quoted one whole, spaces and all (a passphrase), however short; an unquoted one, a run of at
+# least 4 characters. The quoted forms are bounded, so a quote left open costs a bounded scan from each match
+# start; an unclosed or overlong quoted value loses its first word, as an unquoted one would.
+_SECRET_VALUE = r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[\"']?[^\s\"'`,;&]{4,})"
 _SECRET_KV_RE = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|accountkey|auth"
-                           r"|credentials?)[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?)([^\s\"'`,;&]{4,})")
+                           r"|credentials?)[\"']?[ \t]{0,3}[:=][ \t]{0,3})" + _SECRET_VALUE)
 _AUTH_TOKEN_RE = re.compile(r"(?i)(\bauth(?:entication)?[ _-]?token[ \t]{1,3})([A-Za-z0-9._-]{8,})")
-# A command-line flag that names a secret (--password, --api-key, --db-password, -token ...): the next argument
-# is its value, the usual form in .mcp.json args and hook commands. A --no-... flag takes no value.
-_SECRET_FLAG = (r"--?(?!no-)(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:password|passwd|pwd|secret|token|api[_-]?key|apikey"
-                r"|access[_-]?key|key|auth|credentials?)")
-_SECRET_FLAG_RE = re.compile(r"(?i)((?<![^\s\"'])" + _SECRET_FLAG + r"[ \t]{1,3}[\"']?)([^\s\"'`,;&]{4,})")
+# A command-line flag that names a secret (--password, --api-key, --db-password, -token ...): the next argument,
+# or what follows its '=', is its value, the usual form in .mcp.json args and hook commands. A --no-... flag
+# takes no value. A one-letter flag (mysql's -p, redis-cli's -a) is not one: most tools use those for other things.
+_SECRET_FLAG = (r"--?(?!no-)(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:password|passwd|pwd|pass(?:phrase)?|secret|token"
+                r"|bearer|api[_-]?key|apikey|access[_-]?key|key|auth|credentials?)")
+_SECRET_FLAG_RE = re.compile(r"(?i)((?<![^\s\"'])" + _SECRET_FLAG + r"(?:[ \t]{1,3}|=))" + _SECRET_VALUE)
 _SECRET_FLAG_ARG_RE = re.compile(r"(?i)" + _SECRET_FLAG)
+_SECRET_FLAG_EQ_RE = re.compile(r"(?is)\A(\s*" + _SECRET_FLAG + r"=).+")  # one argument: --password=<value>
+# The password in a name:password argument (curl's -u, --user, -U and --proxy-user), not a URL's scheme.
+_USER_PASSWORD_RE = re.compile(r"(?<![^\s\"'])((?:-[uU][ \t]{0,3}|--(?:proxy-)?user(?:[ \t]{1,3}|=))[\"']?"
+                               r"[^\s:\"']{1,64}:)(?!//)([^\s\"']{1,200})")
 _EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![\w-])")
 _PHONE_RE = re.compile(r"(?<![\w+])\+[1-9](?:[ .()-]{0,2}[0-9]){6,14}(?![0-9])")  # international form only
 _LONG_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}")
@@ -109,10 +118,12 @@ def _long_token(m):
 def redact(s, long_tokens=True):
     """`s` with secrets and personal data replaced by [redacted]: known token formats, private keys (and
     all text after one), passwords in URLs, authorization headers, `password=`/`token:`-style values, the
-    value after a flag such as `--password` or `--api-key`, e-mail addresses and international phone numbers, and, with `long_tokens`, opaque 32+ character
-    strings (not for ids, where hyphenated names would trip it)."""
+    value after a flag such as `--password` or `--api-key` (a quoted value whole), the password in `-u
+    name:password`, e-mail addresses and international phone numbers, and, with `long_tokens`, opaque 32+
+    character strings (not for ids, where hyphenated names would trip it)."""
     s = _PRIVATE_KEY_RE.sub("[redacted]", str(s if s is not None else ""))
-    for rx in (_URL_PASSWORD_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _SECRET_KV_RE, _SECRET_FLAG_RE):
+    for rx in (_URL_PASSWORD_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _SECRET_KV_RE, _SECRET_FLAG_RE,
+               _USER_PASSWORD_RE):
         s = rx.sub(lambda m: m.group(1) + "[redacted]", s)
     s = _PHONE_RE.sub("[redacted]", _EMAIL_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", s)))
     return _LONG_TOKEN_RE.sub(_long_token, s) if long_tokens else s
@@ -1266,9 +1277,10 @@ def _plugin_mcp(root, pj, issues=None):
             if not isinstance(cfg, dict):
                 continue
             args = [text_of(x) for x in as_list(cfg.get("args"))[:4]]
-            # the whole argument after --password and the like, even one with spaces in it
-            args = ["[redacted]" if n and _SECRET_FLAG_ARG_RE.fullmatch(args[n - 1].strip()) else x
-                    for n, x in enumerate(args)]
+            # the whole value of --password and the like, even one with spaces in it: the argument after the
+            # flag, or the rest of a --password=<value> argument
+            args = ["[redacted]" if n and _SECRET_FLAG_ARG_RE.fullmatch(args[n - 1].strip())
+                    else _SECRET_FLAG_EQ_RE.sub(r"\1[redacted]", x) for n, x in enumerate(args)]
             target = cfg.get("url") or " ".join([text_of(cfg.get("command"))] + args)
             servers[name] = {
                 "name": name,
