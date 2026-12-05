@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import search_fixture  # noqa: E402
 from test_inventory_state import Home  # noqa: E402
 from test_io_safety import isolated_env, run_cli  # noqa: E402
 from test_skillmaster import skill, sm, tool_use, w, wj  # noqa: E402
@@ -367,6 +368,167 @@ class FeedbackSkillTests(Home):
         code, out, err = self.add("--skill", fake("gh" + "p_", B62, 36))
         self.assertEqual(code, 2)
         self.assertEqual(self.ledger(), [])
+
+
+
+class SearchCoverageTests(Home):
+    """Search reads whole files. It used to index the first 1,500 characters of a body and the first 15
+    lines that looked like headings, # comments in code blocks included, so a word deep in a file reported
+    a gap for a skill that was installed."""
+
+    def test_a_word_deep_in_a_long_body_is_found(self):
+        steps = "".join("Step %d: keep the change small and check it before the next one.\n" % n for n in range(60))
+        self.assertGreater(len(steps), 3000)
+        w(self.home / "skills" / "scanner" / "SKILL.md", skill("Scan documents").replace(
+            "Body text.", steps + "Run zorblaxocr on each page.\n"))
+        self.assertEqual(self.search("zorblaxocr"), ["scanner"])
+
+    def test_a_heading_after_a_block_of_code_comments_is_found(self):
+        code = "```python\n" + "".join("# step %d: %s\nx%d = load('%s')\n" % (n, "a" * 60, n, "b" * 40)
+                                       for n in range(20)) + "```\n"
+        topics = "".join("## Topic %d\n\n%s\n\n" % (n, "More text on this topic. " * 4) for n in range(20))
+        w(self.home / "skills" / "ocr" / "SKILL.md", "---\ndescription: Page tools\n---\n# Tool\n\n" + code
+          + "\n## Extract Text from Scanned Pages\n\nUse the helper.\n\n" + topics + "## Quokka handling\n\nx\n")
+        it = self.items()["ocr"]
+        self.assertEqual(it["headings"][:3], ["Tool", "Extract Text from Scanned Pages", "Topic 0"],
+                         "a # comment in a code block is not a heading")
+        self.assertEqual(len(it["headings"]), 15, "the inventory keeps the first 15 headings")
+        self.assertEqual(self.search("scanned"), ["ocr"])
+        self.assertEqual(self.search("quokka"), ["ocr"], "search reads every heading")
+
+    def test_no_match_suggests_rephrasing_before_discover(self):
+        self.skills_dir("demo")
+        code, out, err = self.cli("search", "zzqqxx")
+        self.assertEqual(code, 0, err)
+        self.assertIn("no match among 1 entries - rephrase the task as the capability it needs, or add "
+                      "--include-disabled, before asking skill-master to discover", out)
+
+    def test_a_file_of_many_tiny_sections_is_searched_quickly(self):
+        w(self.home / "skills" / "heads" / "SKILL.md", "---\ndescription: d\n---\n"
+          + "".join("## h%d\nt%d\n" % (n, n) for n in range(25000)))
+        t0 = time.time()
+        self.assertEqual(self.search("h5", "t5"), ["heads"])
+        self.assertLess(time.time() - t0, 2.0)
+
+
+class AbbreviationTests(Home):
+    """A query and a description that name the same thing in different words still meet: PR and pull
+    request, TDD and test-driven or tests first. A lone "request" in "feature request" does not count."""
+
+    def setUp(self):
+        super().setUp()
+        for name, desc in (("checks", "Check a PR before merging"), ("branches", "Open a pull request from a branch"),
+                           ("specs", "Turn a feature request into a plan"), ("tdd-loop", "Run the TDD loop"),
+                           ("red-green", "Test-driven development, red then green")):
+            w(self.home / "skills" / name / "SKILL.md", skill(desc))
+
+    def test_pr_and_pull_request(self):
+        self.assertEqual(sorted(self.search("pull", "request")), ["branches", "checks"])
+        self.assertEqual(sorted(self.search("PR")), ["branches", "checks"])
+
+    def test_tdd_test_driven_and_tests_first(self):
+        for query in (["TDD"], ["test", "driven"], ["write", "the", "tests", "first"]):
+            with self.subTest(query=query):
+                self.assertEqual(sorted(self.search(*query)[:2]), ["red-green", "tdd-loop"])
+
+
+class RealisticHome(Home):
+    """About 60 skills from a dozen plugins, with descriptions and long bodies written like real ones
+    (search_fixture.py), so ranking is tested against the competition a real install has."""
+
+    def setUp(self):
+        super().setUp()
+        search_fixture.install(self.home, self.project)
+
+    def results(self, query, *argv, **kw):
+        code, out, err = self.cli("search", "--json", "-k", kw.get("k", 8), *(list(argv) + query.split()))
+        self.assertEqual(code, 0, err)
+        return json.loads(out)["results"]
+
+    def ids(self, query, k=8):
+        return [r["id"] for r in self.results(query, k=k)]
+
+
+CODE_REVIEW = ("engineering:code-review", "agent-protocols:code-review-and-quality")
+TDD = ("superpowers:test-driven-development", "agent-protocols:test-driven-development")
+
+
+class RankingTests(RealisticHome):
+    """Plain task phrasings put the obvious skill in the top 3. On a real install they used to rank it
+    4th to 13th, below skills that share one common word with the task."""
+
+    def assertInTop3(self, query, expected):
+        ids = self.ids(query)
+        self.assertTrue(set(ids[:3]) & set(expected), "%r ranked %s" % (query, ids))
+        return ids
+
+    def test_edit_a_pdf(self):
+        ids = self.assertInTop3("edit a pdf", ["anthropic-skills:pdf"])
+        self.assertTrue(ids[0] == "anthropic-skills:pdf" or ids[0].startswith("pdf-viewer:"), ids)
+
+    def test_review_a_pull_request(self):
+        ids = self.assertInTop3("review a pull request", CODE_REVIEW)
+        self.assertNotIn("product-management:write-spec", ids[:3])
+
+    def test_write_unit_tests_first(self):
+        self.assertInTop3("write unit tests first", TDD)
+
+    def test_the_readme_example_task(self):
+        # README: "route: add rate limiting to the FastAPI service". The skill's rate-limiting section sits
+        # far into a long body, and four other skills mention rate limits in their descriptions.
+        self.assertInTop3("add rate limiting to the FastAPI service", ["agent-protocols:security-and-hardening"])
+
+    def test_words_found_only_deep_in_a_body(self):
+        for query in ("pytesseract", "watermark", "OCR a scanned PDF"):
+            with self.subTest(query=query):
+                self.assertEqual(self.ids(query)[0], "anthropic-skills:pdf")
+
+    def test_queries_that_already_worked_keep_their_answer(self):
+        self.assertEqual(set(self.ids("test driven development")[:2]), set(TDD),
+                         "the spec skill that mentions test-driven development deep in its body stays below both")
+        for query, expected in (
+                ("make a powerpoint", ["anthropic-skills:pptx"]), ("fill in a pdf form", ["pdf-viewer:fill-form"]),
+                ("merge pdf files", ["anthropic-skills:pdf"]), ("rotate pages", ["anthropic-skills:pdf"]),
+                ("edit a word document", ["anthropic-skills:docx"]), ("deploy to production", ["engineering:deploy-checklist"]),
+                ("debug a failing test", ["engineering:debug", "superpowers:systematic-debugging"]),
+                ("write a spec", ["product-management:write-spec", "agent-protocols:spec-driven-development"]),
+                ("commit and open a pull request", ["agent-protocols:git-workflow-and-versioning"]),
+                ("hash passwords with bcrypt", ["agent-protocols:security-and-hardening"]),
+                ("retry with exponential backoff", ["twilio-developer-kit:twilio-reliability-patterns"]),
+                ("send an sms", ["twilio-developer-kit:twilio-sms-send-message"]),
+                ("roblox datastore", ["roblox-dev:roblox-datastores"]), ("options volatility", ["lseg:option-vol-analysis"]),
+                ("plan a sprint", ["product-management:sprint-planning"]), ("red green refactor", TDD)):
+            with self.subTest(query=query):
+                self.assertIn(self.ids(query)[0], expected)
+
+
+class ExplainTests(RealisticHome):
+    """Search says why each hit ranked: the points each query word earned in each field, the body section
+    that counted, the words it did not match, and the coverage factor that multiplies the sum."""
+
+    def test_json_breaks_each_score_down(self):
+        rows = self.results("fill in a pdf form")
+        for r in rows:
+            why = r["why"]
+            total = sum(sum(fields.values()) for fields in why["points"].values()) * why["coverage_factor"]
+            self.assertAlmostEqual(total, r["score"], delta=0.05 * len(why["points"]) + 0.01, msg=r["id"])
+        top = rows[0]
+        self.assertEqual(top["id"], "pdf-viewer:fill-form")
+        self.assertEqual(set(top["why"]["points"]), {"fill", "pdf", "form"})
+        self.assertIn("name", top["why"]["points"]["fill"])
+        self.assertEqual((top["why"]["missing"], top["why"]["coverage_factor"]), ([], 1.0))
+
+    def test_text_output_says_where_each_word_matched(self):
+        code, out, err = self.cli("search", "-k", "1", "--explain", "pytesseract", "zzqqxx")
+        self.assertEqual(code, 0, err)
+        self.assertIn("   matched: pytesseract [body] | missing: zzqqxx | section: Extract Text from Scanned PDFs | ", out)
+        self.assertRegex(out, r"\n   why: pytesseract body [0-9.]+; x0\.75 for coverage = [0-9.]+\n")
+
+    def test_a_synonym_is_shown_with_the_word_it_stands_for(self):
+        top = self.results("make a powerpoint", k=1)[0]
+        self.assertEqual(top["id"], "anthropic-skills:pptx")
+        self.assertIn("pptx (for powerpoint)", top["why"]["points"])
+        self.assertEqual(top["why"]["missing"], ["make"], "a synonym hit covers the word it stands for")
 
 
 if __name__ == "__main__":

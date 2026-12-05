@@ -4,7 +4,7 @@
 Commands
   paths            where everything lives (state dir, transcripts, settings, plugin roots)
   inventory        every installed skill, command and agent, grouped by plugin
-  search           full-text search over all skills/agents (names AND full descriptions)
+  search           full-text search over all skills/agents (names, descriptions and whole files)
   usage            real usage mined from local transcripts, kept in an append-only ledger
   feedback         add / list / summary of feedback that agents leave about skills
   overlaps         clusters of skills that look like duplicates of each other
@@ -728,6 +728,7 @@ _VAR_PATH_RE = re.compile(r"\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/([\w./-]
 _FENCE_RE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")
 _TICKS_RE = re.compile(r"`+")
 _HEADING_RE = re.compile(r"#{1,3}[ \t]")
+_ANY_HEADING_RE = re.compile(r"#{1,6}[ \t]")
 
 
 def _drop_code_spans(line):
@@ -753,19 +754,24 @@ def _drop_code_spans(line):
     return "".join(out)
 
 
-def _prose(body):
-    """`body` without fenced code blocks and inline code spans, where a markdown link is example text."""
-    out, fence = [], None
-    for line in body.splitlines(True):
+def _fenced(lines):
+    """(line, in_code) for each line, in_code being true inside a fenced code block and on its fences."""
+    fence = None
+    for line in lines:
         m = _FENCE_RE.match(line)
         if fence is None:
             if m:
                 fence = m.group(1)
-            else:
-                out.append(_drop_code_spans(line))
-        elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not line[m.end():].strip():
-            fence = None
-    return "".join(out)
+            yield line, bool(m)
+        else:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not line[m.end():].strip():
+                fence = None
+            yield line, True
+
+
+def _prose(body):
+    """`body` without fenced code blocks and inline code spans, where a markdown link is example text."""
+    return "".join(_drop_code_spans(line) for line, code in _fenced(body.splitlines(True)) if not code)
 
 
 def _link_targets(text):
@@ -779,19 +785,38 @@ def _link_targets(text):
             yield path
 
 
+def _heading_text(line, pattern=_HEADING_RE):
+    """The text of an ATX heading line (level 1-3 by default), else None. Checked line by line: the single
+    pattern this replaces backtracked cubically on a long run of spaces. A closing run of #s after a space is
+    dropped, as in CommonMark."""
+    if not pattern.match(line):
+        return None
+    text = line.lstrip("#").strip(" \t")
+    closed = text.rstrip("#")
+    if closed != text and (not closed or closed[-1] in " \t"):
+        text = closed.rstrip(" \t")
+    return text or None
+
+
 def _headings(body):
-    """The text of every level 1-3 ATX heading, line by line (the single pattern this replaces backtracked
-    cubically on a long run of spaces). A closing run of #s after a space is dropped, as in CommonMark."""
-    out = []
-    for line in body.splitlines():
-        if not _HEADING_RE.match(line):
+    """Every level 1-3 heading outside fenced code: a `# comment` in a code block is not a heading."""
+    return [h for h in (_heading_text(line) for line, code in _fenced(body.splitlines()) if not code) if h]
+
+
+def _sections(body):
+    """(heading, text) for each part of `body` that starts at a heading (any level) outside fenced code, the
+    text running to the next such heading, code included. Text before the first heading has the heading ''."""
+    out, head, buf = [], "", []
+    for line, code in _fenced(body.splitlines()):
+        h = None if code else _heading_text(line, _ANY_HEADING_RE)
+        if h is None:
+            buf.append(line)
             continue
-        text = line.lstrip("#").strip(" \t")
-        closed = text.rstrip("#")
-        if closed != text and (not closed or closed[-1] in " \t"):
-            text = closed.rstrip(" \t")
-        if text:
-            out.append(text)
+        if head or buf:
+            out.append((head, "\n".join(buf)))
+        head, buf = h, []
+    if head or buf:
+        out.append((head, "\n".join(buf)))
     return out
 
 
@@ -891,7 +916,7 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
         "mtime": mtime,
         "headings": [one_line(h, 80) for h in _headings(body)[:15]],
         "issues": issues,
-        "_body": body[:2500],
+        "_body": body,  # searched in full, never printed or saved (strip_private)
     }
     if kind == "agent":
         item["model"] = text_of(fm.get("model"))
@@ -1478,13 +1503,60 @@ def _stem(w):
     return w
 
 
-def tokens(text):
+def _words(text):
+    """(word, stem) for each word of `text` that search and overlaps compare."""
     t = str(text or "").lower().replace("c++", " cpp ").replace("c#", " csharp ").replace(".net", " dotnet ")
-    return [_stem(w) for w in re.findall(r"[a-z0-9]+", t) if len(w) > 1 and w not in _STOP]
+    out = []
+    for w in re.findall(r"[a-z0-9]+", t):
+        if len(w) > 1 and w not in _STOP:
+            s = _STEMS.get(w) if len(w) > 3 and w.isalpha() else w
+            if s is None:
+                s = _STEMS[w] = _stem(w)
+            out.append((w, s))
+    return out
 
 
-FIELD_WEIGHTS = (("name", 3.0), ("plugin", 0.5), ("description", 2.0), ("when_to_use", 2.0),
-                 ("headings", 0.75), ("body", 0.25))
+_STEMS = {}  # word -> stem: full bodies repeat the same words many times
+
+
+def tokens(text):
+    return [s for _, s in _words(text)]
+
+
+# Two-word phrases that name one thing, by stem. A document that holds one also gets its token, and in a
+# query the phrase becomes the token, so "review a pull request" finds a description that says "PR", and
+# "write tests first" finds "test-driven development", without a lone "request" or "first" counting.
+PHRASES = {("pull", "request"): "pr", ("test", "driven"): "tdd", ("test", "first"): "tdd"}
+
+
+def _phrased(pairs):
+    """Query words from _words with each phrase put in place of its two words, labelled with both."""
+    out, i = [], 0
+    while i < len(pairs):
+        c = PHRASES.get((pairs[i][1], pairs[i + 1][1])) if i + 1 < len(pairs) else None
+        if c is None:
+            out.append(pairs[i])
+            i += 1
+        else:
+            out.append((pairs[i][0] + " " + pairs[i + 1][0], c))
+            i += 2
+    return out
+
+
+def search_tokens(text):
+    """A document's tokens, plus the token of each phrase in it."""
+    toks = tokens(text)
+    return toks + [PHRASES[p] for p in zip(toks, toks[1:]) if p in PHRASES]
+
+
+# Search weights. Each field is scored on its own (BM25F, with term saturation and length normalisation
+# per field), so a hit in a short name or description is not drowned out by a long body. The body counts
+# through its best section, at BODY_WEIGHT; within a section a heading word counts SECTION_HEAD_BOOST
+# times. The sum is multiplied by COVER_MIN + (1 - COVER_MIN) * the share of query terms matched.
+FIELD_WEIGHTS = (("name", 3.0), ("plugin", 0.5), ("description", 2.0), ("when_to_use", 2.0))
+BODY_WEIGHT = 1.25
+SECTION_HEAD_BOOST = 2.0
+COVER_MIN = 0.5
 
 
 def _field_text(it, field):
@@ -1492,54 +1564,118 @@ def _field_text(it, field):
         return " ".join([it["id"].split(":")[-1]] + [a.split(":")[-1] for a in it.get("aliases", [])])
     if field == "plugin":
         return it.get("plugin") or ""
-    if field == "headings":
-        return " ".join(it.get("headings") or [])
-    if field == "body":
-        return (it.get("_body") or "")[:1500]
     return it.get(field) or ""
 
 
+class Query:
+    """A search query: `base` holds its terms (stems, a phrase as its token), `weights` adds the synonyms
+    of its words at SYN_WEIGHT, `stands_for` maps each term to the query terms a hit on it covers (a
+    synonym covers the word it stands for), and `label` gives each term as written, a synonym marked."""
+
+    def __init__(self, text):
+        pairs = _phrased(_words(text))
+        self.base = list(dict.fromkeys(s for _, s in pairs))
+        self.weights = dict.fromkeys(self.base, 1.0)
+        self.stands_for = {t: {t} for t in self.base}
+        self.label = {}
+        for w, s in pairs:
+            self.label.setdefault(s, w)
+        for w, s in _words(text):
+            exp = SYNONYMS.get(w)
+            if not exp:
+                continue
+            for word, t in _phrased(_words(exp)):
+                self.weights.setdefault(t, SYN_WEIGHT)
+                self.label.setdefault(t, "%s (for %s)" % (word, w))
+                self.stands_for.setdefault(t, set()).update({s} & set(self.base))
+
+
 class Index:
-    """BM25 over weighted fields."""
+    """Ranks entries for a query. A term scores idf * weight * BM25 saturation in each field of
+    FIELD_WEIGHTS, the field's length compared to that field's average, and in the best-matching section of
+    the body (a heading with the text up to the next heading, code included, compared to the average
+    section), so a section deep in a long file can win and the file's length does not count against it.
+    explain() says where each point came from."""
     K1, B = 1.2, 0.75
 
     def __init__(self, items):
-        self.items, self.tf, self.dl = items, [], []
-        df = Counter()
+        self.items, self.fields, self.sections = items, [], []
+        df, total, count = Counter(), Counter(), Counter()
+        sec_total = head_total = sec_count = 0
         for it in items:
-            tf = Counter()
-            for field, w in FIELD_WEIGHTS:
-                for t in tokens(_field_text(it, field)):
-                    tf[t] += w
-            self.tf.append(tf)
-            self.dl.append(sum(tf.values()) or 1.0)
-            df.update(tf.keys())
+            fields, seen = {}, set()
+            for f, _ in FIELD_WEIGHTS:
+                c = Counter(search_tokens(_field_text(it, f)))
+                if c:
+                    n = sum(c.values())
+                    fields[f] = (c, n)
+                    total[f] += n
+                    count[f] += 1
+                    seen.update(c)
+            secs = []
+            for head, text in _sections(it.get("_body") or ""):
+                hc, tc = Counter(search_tokens(head)), Counter(search_tokens(text))
+                if hc or tc:
+                    hn, tn = sum(hc.values()), sum(tc.values())
+                    secs.append((head, hc, hn, tc, tn))
+                    head_total += hn
+                    sec_total += tn
+                    sec_count += 1
+                    seen.update(hc)
+                    seen.update(tc)
+            self.fields.append(fields)
+            self.sections.append(secs)
+            df.update(seen)
         self.n = len(items)
-        self.avgdl = (sum(self.dl) / self.n) if self.n else 1.0
+        self.avg = {f: total[f] / count[f] for f in count}
+        self.avg_head = (head_total / sec_count) if head_total else 1.0
+        self.avg_section = (sec_total / sec_count) if sec_total else 1.0
         self.idf = {t: math.log(1.0 + (self.n - c + 0.5) / (c + 0.5)) for t, c in df.items()}
 
-    def search(self, query, k=8):
-        base = list(dict.fromkeys(tokens(query)))
-        q = {t: 1.0 for t in base}
-        for w in re.findall(r"[a-z0-9]+", str(query).lower()):
-            for t in tokens(SYNONYMS.get(w, "")):
-                q.setdefault(t, SYN_WEIGHT)
+    def _norm(self, n, avg):
+        return 1 - self.B + self.B * n / avg
+
+    def _sat(self, x):
+        return x * (self.K1 + 1) / (self.K1 + x)
+
+    def explain(self, i, q):
+        """How entry `i` scores for Query `q`: {"score", "points": {term: {field: points}} for each term that
+        hit, "section": the heading of the body section that counted (None when none did, '' for the text
+        before the first heading), "covered": the query terms matched, "factor": the coverage factor}."""
+        points = defaultdict(dict)
+        for f, w in FIELD_WEIGHTS:
+            c, n = self.fields[i].get(f, (None, 0))
+            for t, qw in q.weights.items():
+                if c and t in c:
+                    points[t][f] = w * qw * self.idf[t] * self._sat(c[t] / self._norm(n, self.avg[f]))
+        best, best_sum, section = {}, 0.0, None
+        for head, hc, hn, tc, tn in self.sections[i]:
+            pts = {}
+            for t, qw in q.weights.items():
+                if t in hc or t in tc:  # heading and text count together, then saturate
+                    x = (SECTION_HEAD_BOOST * hc.get(t, 0) / self._norm(hn, self.avg_head)
+                         + tc.get(t, 0) / self._norm(tn, self.avg_section))
+                    pts[t] = BODY_WEIGHT * qw * self.idf[t] * self._sat(x)
+            total = sum(pts.values())
+            if total > best_sum:
+                best, best_sum, section = pts, total, head
+        for t, p in best.items():
+            points[t]["body"] = p
+        covered = set().union(*(q.stands_for.get(t, ()) for t in points)) & set(q.base)
+        factor = COVER_MIN + (1 - COVER_MIN) * (len(covered) / len(q.base) if q.base else 0.0)
+        score = factor * sum(sum(v.values()) for v in points.values())
+        return {"score": score, "points": dict(points), "section": section, "covered": covered, "factor": factor}
+
+    def ranked(self, query, k=8):
+        """(Query, [(score, index, explain())] for the best `k` entries, best first)."""
+        q = query if isinstance(query, Query) else Query(query)
         res = []
-        for i, tf in enumerate(self.tf):
-            s, hit, covered = 0.0, [], 0
-            for t, qw in q.items():
-                f = tf.get(t)
-                if not f:
-                    continue
-                s += qw * self.idf[t] * f * (self.K1 + 1) / (f + self.K1 * (1 - self.B + self.B * self.dl[i] / self.avgdl))
-                hit.append(t)
-                covered += t in base
-            if s > 0:
-                # reward documents that cover more of what was asked, not one rare word
-                s *= 0.5 + 0.5 * (covered / len(base) if base else 0.0)
-                res.append((s, i, hit))
+        for i in range(self.n):
+            why = self.explain(i, q)
+            if why["score"] > 0:
+                res.append((why["score"], i, why))
         res.sort(key=lambda r: (-r[0], self.items[r[1]]["id"]))
-        return res[:k]
+        return q, res[:k]
 
 
 # --------------------------------------------------------------------------- name resolution
@@ -2150,6 +2286,17 @@ def cmd_inventory(ctx, a):
     return 0
 
 
+def _why(q, why):
+    """explain() in the query's own words: points per word and field, the section that counted, the words
+    not matched, the coverage factor."""
+    return {
+        "points": {q.label.get(t, t): {f: round(x, 2) for f, x in fs.items()} for t, fs in why["points"].items()},
+        "section": why["section"],
+        "missing": [q.label.get(t, t) for t in q.base if t not in why["covered"]],
+        "coverage_factor": round(why["factor"], 2),
+    }
+
+
 def cmd_search(ctx, a):
     query = (sys.stdin.read() if a.stdin else " ".join(a.query or [])).strip()
     if not query:
@@ -2158,14 +2305,15 @@ def cmd_search(ctx, a):
     kinds = {"skill": ("skill", "command"), "agent": ("agent",), "all": ("skill", "command", "agent")}[a.kind]
     pool = [i for i in inv["items"] if i["kind"] in kinds and (a.include_disabled or i["enabled"])
             and (i["model_invocable"] or i["kind"] == "agent" or a.include_user_only)]
-    hits = Index(pool).search(query, a.k)
+    q, hits = Index(pool).ranked(query, a.k)
     fb = feedback_by_skill(ctx)
     rows = []
-    for s, idx, hit in hits:
+    for s, idx, why in hits:
         it = pool[idx]
         rows.append({
             "id": it["id"], "kind": it["kind"], "score": round(s, 2), "origin": it["origin"], "enabled": it["enabled"],
-            "required": it.get("required", False), "matched": hit, "description": it["description"], "when_to_use": it["when_to_use"],
+            "required": it.get("required", False), "matched": [t for t in q.weights if t in why["points"]],
+            "why": _why(q, why), "description": it["description"], "when_to_use": it["when_to_use"],
             "issues": it["issues"], "feedback": dict(fb.get(it["id"], {})), "path": it["path"],
         })
     if a.json:
@@ -2174,7 +2322,8 @@ def cmd_search(ctx, a):
         return 0
     print(DATA_NOTICE)
     if not rows:
-        print("no match among %d entries - probably a gap (ask skill-master to discover)" % len(pool))
+        print("no match among %d entries - rephrase the task as the capability it needs, or add --include-disabled, "
+              "before asking skill-master to discover" % len(pool))
         return 0
     top = rows[0]["score"] or 1.0
     for n, r in enumerate(rows, 1):
@@ -2192,7 +2341,17 @@ def cmd_search(ctx, a):
         print("   " + one_line(r["description"] or "(no description)", 260))
         if r["when_to_use"]:
             print("   when: " + one_line(r["when_to_use"], 200))
-        say("   matched: %s | %s", ", ".join(r["matched"]), r["path"])
+        w = r["why"]
+        parts = ["matched: " + ", ".join("%s [%s]" % (word, ", ".join(fs)) for word, fs in w["points"].items())]
+        if w["missing"]:
+            parts.append("missing: " + ", ".join(w["missing"]))
+        if w["section"] is not None:
+            parts.append("section: " + (one_line(w["section"], 80) or "(top of file)"))
+        say("   %s | %s", " | ".join(parts), r["path"])
+        if a.explain:
+            say("   why: %s; x%.2f for coverage = %.1f", "; ".join(
+                "%s %s" % (word, " + ".join("%s %.1f" % fx for fx in fs.items())) for word, fs in w["points"].items()),
+                w["coverage_factor"], r["score"])
     return 0
 
 
@@ -2401,7 +2560,9 @@ def build_parser():
     p.add_argument("--kind", choices=("skill", "agent", "all"), default="all")
     p.add_argument("--include-disabled", action="store_true")
     p.add_argument("--include-user-only", action="store_true", help="include skills the model cannot invoke")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--explain", action="store_true",
+                   help="also print how each score was made: points per word and field, times the coverage factor")
+    p.add_argument("--json", action="store_true", help="results with a `why` breakdown of each score")
     p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("usage", help="usage mined from transcripts (+ ledger)")
