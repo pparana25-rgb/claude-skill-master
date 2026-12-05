@@ -1596,9 +1596,12 @@ def cmd_feedback(ctx, a):
         verdict = (a.verdict or "").lower().strip()
         if verdict not in VERDICTS:
             die("--verdict must be one of: " + ", ".join(VERDICTS))
-        skill = sanitize(a.skill, 200) or "none"
-        if not re.fullmatch(r"[A-Za-z0-9_.:@/ -]+", skill):
-            die("--skill must be a skill id like plugin:name, or 'none'")
+        skill = (a.skill or "").strip(" ")  # a line break at either end is rejected below, not dropped
+        if not skill:
+            die("--skill is required: the skill id as invoked (plugin:name), or 'none' when no skill fit")
+        if _hidden_in(skill) or re.search(r"[\"'`$\\]", skill):
+            die("--skill must not hold line breaks, quotes, $, backticks, backslashes or control characters")
+        skill = "none" if skill.lower() == "none" else skill
         note = sanitize(sys.stdin.read() if a.stdin else (a.note or ""), 600)
         if not note and verdict != "helpful":
             die("a note is required: say what you tried, what went wrong, what was missing")
@@ -1608,6 +1611,10 @@ def cmd_feedback(ctx, a):
             known = bool(sid)
             if sid:
                 skill = sid
+            elif len(skill) > 200 or not re.fullmatch(r"[\w.:@/ +&-]+", skill):
+                die("--skill must be a skill id like plugin:name, or 'none'")
+            elif sanitize(skill, 200, long_tokens=False) != skill:
+                die("--skill looks like a secret or personal data, not a skill id")
         rec = {
             "ts": iso(now_utc()),
             "skill": skill,
@@ -2406,7 +2413,8 @@ def build_parser():
 
     p = sub.add_parser("feedback", help="feedback ledger: add | list | summary")
     p.add_argument("action", choices=("add", "list", "summary"))
-    p.add_argument("--skill")
+    p.add_argument("--skill", help="add: the skill id as invoked, or 'none' when no skill fit (required); "
+                                   "list, summary: only this skill")
     p.add_argument("--verdict", help="|".join(VERDICTS))
     p.add_argument("--note")
     p.add_argument("--stdin", action="store_true", help="read the note from stdin")

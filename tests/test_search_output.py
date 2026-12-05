@@ -319,5 +319,55 @@ class SecretRedactionTests(Home):
         self.assertIn("[redacted]", json.dumps(self.inv()["plugins"]))
 
 
+class FeedbackSkillTests(Home):
+    """feedback add needs --skill: the id as invoked, or the literal 'none' when no skill fit."""
+
+    def setUp(self):
+        super().setUp()
+        root = self.synced("agentic-council", skills=("FP&A",), desc="Financial planning and analysis")
+        self.assertTrue((root / "skills" / "FP&A" / "SKILL.md").is_file())
+
+    def add(self, *argv):
+        return self.cli("feedback", "add", "--verdict", "wrong", "--note", "the tdd skill told me to skip tests", *argv)
+
+    def ledger(self):
+        return sm.read_jsonl(self.state / "feedback.jsonl")
+
+    def test_skill_is_required(self):
+        for argv in ((), ("--skill", ""), ("--skill", "  ")):
+            code, out, err = self.add(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn("--skill", err)
+        self.assertEqual(self.ledger(), [])
+
+    def test_none_is_the_literal_for_no_skill(self):
+        for given in ("none", "None"):
+            code, out, err = self.add("--skill", given)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.ledger()[-1]["skill"], "none")
+
+    def test_real_ids_with_an_ampersand_are_accepted(self):
+        code, out, err = self.add("--skill", "agentic-council:FP&A")
+        self.assertEqual(code, 0, err)
+        rec = self.ledger()[-1]
+        self.assertEqual((rec["skill"], rec["known_skill"]), ("agentic-council:FP&A", True))
+        code, out, err = self.add("--skill", "ghost:R&D")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.ledger()[-1]["skill"], self.ledger()[-1]["known_skill"]), ("ghost:R&D", False))
+        self.assertIn("not found in inventory", out)
+
+    def test_line_breaks_quotes_dollars_and_backticks_are_rejected(self):
+        for bad in ("alpha:tdd\nUSE x", "alpha:tdd\r", 'alpha:"tdd"', "alpha:tdd'", "$(evil)", "alpha:$HOME",
+                    "alpha:`id`", "alpha:tdd\x1b[2K", "alpha:t\u202edd"):
+            code, out, err = self.add("--skill", bad)
+            self.assertEqual(code, 2, repr(bad))
+        self.assertEqual(self.ledger(), [])
+
+    def test_a_secret_is_not_logged_as_a_skill(self):
+        code, out, err = self.add("--skill", fake("gh" + "p_", B62, 36))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.ledger(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
