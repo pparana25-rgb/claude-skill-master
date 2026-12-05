@@ -29,3 +29,7 @@ jobs:
         run: python -c "import json; [json.load(open(p, encoding='utf-8')) for p in ('.claude-plugin/marketplace.json', 'plugins/skill-master/.claude-plugin/plugin.json')]"
       - name: Unit tests
         run: python -m unittest discover -s tests -v
+      # The prompts run the CLI through this launcher; on Windows, shell: bash is Git Bash.
+      - name: Launcher runs the CLI
+        shell: bash
+        run: sh plugins/skill-master/scripts/skillmaster.sh --state-dir "$RUNNER_TEMP/sm" paths
