@@ -886,6 +886,25 @@ class StateDirWriteTests(unittest.TestCase):
         for argv in (("usage", "--no-record"), ("feedback", "list")):
             self.assertEqual(self.run_with(state, *argv)[0], 0, argv)
 
+    def test_a_file_in_the_state_dir_path_is_named_as_not_a_directory(self):
+        # mkdir on the file said 'File exists', as if the state dir were there
+        afile = self.base / "afile"
+        afile.write_text("x", encoding="utf-8")
+        state = afile / "state"
+        why = "Not a directory: %s" % afile
+        for argv in (("inventory", "--save"), ("report", "--save", "--no-record"),
+                     ("feedback", "add", "--skill", "none", "--verdict", "missing", "--note", "x")):
+            code, out, err = self.run_with(state, *argv)
+            self.assertEqual(code, 1, err)
+            self.assertIn("skillmaster: cannot write the state dir %s: %s" % (state, why), err)
+        for argv in (("usage",), ("report",)):
+            code, out, err = self.run_with(state, *argv)
+            self.assertEqual(code, 0, err)
+            self.assertIn("skillmaster: not recording: %s: %s" % (state / "usage-events.jsonl", why), err)
+        code, out, err = self.run_with(afile, "inventory", "--save")  # the state dir itself is the file
+        self.assertEqual(code, 1, err)
+        self.assertIn("skillmaster: cannot write the state dir %s: Not a directory\n" % afile, err)
+
     @unittest.skipUnless(os.name == "posix", "file modes are POSIX")
     def test_every_state_dir_level_a_save_creates_is_owner_only(self):
         old = os.umask(0o022)

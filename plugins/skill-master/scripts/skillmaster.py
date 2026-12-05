@@ -24,6 +24,7 @@ import argparse
 import contextlib
 import datetime as dt
 import difflib
+import errno
 import hashlib
 import io
 import json
@@ -419,9 +420,12 @@ class LedgerLock:
 
 def _ensure_private_dir(d):
     """Create the state dir owner-only (0700), and each missing folder above it the same way (mkdir with
-    parents=True gives those the umask default); an existing directory is left as it is."""
+    parents=True gives those the umask default); an existing directory is left as it is. A file where a
+    folder must go raises NotADirectoryError naming that file (mkdir would say 'File exists')."""
     missing = []
     while not d.is_dir() and d.parent != d:
+        if d.exists():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(d))
         missing.append(d)
         d = d.parent
     for m in reversed(missing):
@@ -432,8 +436,17 @@ def _ensure_private_dir(d):
                 raise
 
 
+def _os_why(e, named):
+    """An OSError's reason for one line of output, followed by the path it concerns unless that is `named`,
+    the path the line already gives: 'Not a directory: <the file in the way>'."""
+    why = e.strerror or str(e)
+    if getattr(e, "filename", None) is not None and str(e.filename) != str(named):
+        why += ": %s" % (e.filename,)
+    return why
+
+
 def _state_write_failed(ctx, e):
-    die("cannot write the state dir %s: %s" % (ctx.state_dir, e.strerror or e), code=1)
+    die("cannot write the state dir %s: %s" % (ctx.state_dir, _os_why(e, ctx.state_dir)), code=1)
 
 
 def append_jsonl(path, records, locked=False):
@@ -2403,7 +2416,7 @@ def collect_usage(ctx, days, record=True, info=None):
                       file=sys.stderr)
                 record = False
         except OSError as e:  # report from what is known, as with --no-record
-            print("skillmaster: not recording: %s: %s" % (ctx.usage_file, e.strerror or e), file=sys.stderr)
+            print("skillmaster: not recording: %s: %s" % (ctx.usage_file, _os_why(e, ctx.usage_file)), file=sys.stderr)
             record = False
     info["recorded"] = record
     info["skipped_lines"] = stats.get("skipped", 0)
