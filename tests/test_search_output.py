@@ -336,12 +336,33 @@ class SecretRedactionTests(Home):
         self.assertEqual(note, "before [redacted]")
 
     def test_redaction_is_linear_on_adversarial_input(self):
+        # "eyJ-" * n: every "eyJ" in one run used to start a JWT match that ran to the end of the run (quadratic)
         for text in ("sk-" * 70000, "a" * 200000, "a@" * 100000, "a." * 100000 + "@", "+1" * 100000,
                      "password=" * 25000, "eyJa." * 40000, "x://a:" * 40000, ("A1" * 20 + "-") * 4000,
-                     "Authorization: " * 15000, "-" * 200000, "_" * 200000):
+                     "Authorization: " * 15000, "-" * 200000, "_" * 200000, "eyJ-" * 50000, "eyJ" + "a" * 100000,
+                     "SG." * 70000, "--password " * 20000, "-p " * 70000):
             t0 = time.time()
             sm.redact(text)
             self.assertLess(time.time() - t0, 1.0, text[:12])
+
+    def test_a_jwt_is_still_redacted_where_a_run_begins(self):
+        jwt = "eyJ" + fake("", B62, 20) + ".eyJ" + fake("", B62, 30) + "." + fake("", B62, 40)
+        for text in ("token " + jwt, "jwt=" + jwt, '{"t": "%s"}' % jwt, jwt):
+            with self.subTest(text=text[:8]):
+                self.assertNotIn(fake("", B62, 30), sm.redact(text, long_tokens=False))
+
+    def test_a_hostile_description_or_hook_command_does_not_stall_the_inventory(self):
+        # shown() redacted the whole text: a 250 KB description took 10 s, a 600 KB hook command 61 s
+        w(self.home / "skills" / "slow" / "SKILL.md", "---\ndescription: %s\n---\nbody\n" % ("eyJ-" * 62000))
+        root = self.skills_dir("hostile", skills=("x",))
+        wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "eyJ-" * 150000}]}]}})
+        for argv in (("search", "--json", "slow"), ("inventory",), ("inventory", "--json")):
+            t0 = time.time()
+            code, out, err = self.cli(*argv)
+            self.assertLess(time.time() - t0, 1.0, argv)
+            self.assertEqual(code, 0, err)
+        self.assertIn("slow", self.search("slow"))
 
     def test_saved_and_printed_inventory_hold_no_secrets(self):
         root = self.synced("leaky", skills=("s",))

@@ -65,7 +65,9 @@ LEGACY_MODEL_RE = re.compile(
     r"\bclaude-(?:instant(?:-v?1(?:\.\d)?)?|2(?:\.[01])?|3(?:-[57])?-(?:opus|sonnet|haiku)(?:-\d{8}|-latest)?|v1)\b"
 )
 # Secret redaction (redact()). Every pattern runs in linear time: a literal prefix, bounded repeats, or a
-# lookbehind that starts a match only where a run begins (an unanchored `\b...{32,}` was quadratic).
+# lookbehind that starts a match only where a run begins (an unanchored `\b...{32,}` was quadratic). A pattern
+# whose unbounded run must be followed by more (the JWT's `\.`) needs that lookbehind when its prefix can recur
+# inside the run: unanchored, each "eyJ" of "eyJ-eyJ-..." started a match that ran to the end of the run.
 SECRET_RE = re.compile(  # token formats with a known prefix
     r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9+/=]{16,}"
     r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
@@ -73,7 +75,7 @@ SECRET_RE = re.compile(  # token formats with a known prefix
     r"|AIza[0-9A-Za-z_-]{30,}|GOCSPX-[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9_.-]{20,}|hf_[A-Za-z0-9]{20,}"
     r"|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|figd_[A-Za-z0-9_-]{20,}|dapi[0-9a-f]{32}(?:-[0-9]+)?"
     r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|SK[0-9a-fA-F]{32}|pat[A-Za-z0-9]{14}\.[0-9a-f]{64}"
-    r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
 )
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN[A-Z ]{0,40}PRIVATE KEY-----[\s\S]*")  # drops the rest of the text
 _URL_PASSWORD_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@]{1,64}:)([^\s/@]{1,128})(?=@)")
@@ -289,8 +291,11 @@ def say(fmt, *args):
 
 def shown(s, n=None, long_tokens=False):
     """Free text from an installed file (a description, a hook command, an MCP target) as it is printed and
-    saved: secrets and personal data redacted (redact()), then on one line, cleaned and cut to `n`."""
-    return one_line(redact(s, long_tokens), n)
+    saved: secrets and personal data redacted (redact()), then on one line, cleaned and cut to `n`. Only the
+    first 4 x n + 1000 characters of it on one line (MAX_FILE_CHARS when n is None) are redacted and kept:
+    a hook command or a plugin.json description has no size limit of its own."""
+    s = re.sub(r"\s+", " ", _HIDDEN_RE.sub("", str(s if s is not None else ""))).strip()
+    return one_line(redact(s[: MAX_FILE_CHARS if n is None else n * 4 + 1000], long_tokens), n)
 
 
 def one_line(s, n=None):
