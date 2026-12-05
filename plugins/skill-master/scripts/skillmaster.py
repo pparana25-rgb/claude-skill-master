@@ -3185,11 +3185,12 @@ def cmd_search(ctx, a):
 def persistence_note(ctx):
     """Why what this run writes to the state dir may not last, or None. A cloud container's own disk is
     recycled; a checkout in a cloud session starts from a fresh clone each time, so it keeps changes only
-    once they are committed and pushed."""
-    if ctx.state_source == "default" and str(ctx.claude_home).startswith("/root"):
+    once they are committed and pushed. Claude Code sets CLAUDE_CODE_REMOTE=true in a cloud session."""
+    remote = os.environ.get("CLAUDE_CODE_REMOTE") == "true"
+    if ctx.state_source == "default" and remote:
         return ("note: state dir is inside this container; it is lost when a cloud container is recycled. "
                 "Attach the claude-skill-master repo (registry/) or set SKILL_MASTER_HOME to keep it.")
-    if ctx.state_source == "registry checkout" and os.environ.get("CLAUDE_CODE_REMOTE") == "true":
+    if ctx.state_source == "registry checkout" and remote:
         return ("note: the state dir %s is a checkout in a cloud session; what is written there survives only if "
                 "it is committed and pushed before the session ends." % ctx.state_dir)
     return None

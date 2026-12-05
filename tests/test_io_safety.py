@@ -1060,12 +1060,20 @@ class PersistenceNoteTests(unittest.TestCase):
         self.assertNotIn("note:", err)
 
     def test_a_cloud_containers_own_state_dir_is_lost(self):
-        container = types.SimpleNamespace(state_source="default", claude_home=Path("/root/.claude"),
-                                          state_dir=Path("/root/.claude/skill-master"))
-        self.assertIn("lost when a cloud container is recycled", sm.persistence_note(container))
-        laptop = types.SimpleNamespace(state_source="default", claude_home=Path("/home/me/.claude"),
-                                       state_dir=Path("/home/me/.claude/skill-master"))
-        self.assertIsNone(sm.persistence_note(laptop))
+        # CLAUDE_CODE_REMOTE=true marks a cloud session (Claude Code's environment variable reference). The
+        # path says nothing: root on one's own Linux machine has HOME=/root, and a cloud config dir can be elsewhere.
+        def note(remote, home):
+            with mock.patch.dict(os.environ):
+                os.environ.pop("CLAUDE_CODE_REMOTE", None)
+                if remote:
+                    os.environ["CLAUDE_CODE_REMOTE"] = "true"
+                return sm.persistence_note(types.SimpleNamespace(
+                    state_source="default", claude_home=Path(home), state_dir=Path(home) / "skill-master"))
+
+        for home in ("/root/.claude", "/home/user/.claude", "/rootfs/home/me/.claude", "C:/Users/me/.claude"):
+            with self.subTest(home=home):
+                self.assertIn("lost when a cloud container is recycled", note(True, home))
+                self.assertIsNone(note(False, home))
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_REMOTE": "true"}):
             explicit = types.SimpleNamespace(state_source="--state-dir", claude_home=Path("/root/.claude"),
                                              state_dir=Path("/tmp/x"))

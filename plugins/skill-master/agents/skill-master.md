@@ -58,7 +58,7 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.sh" overlaps --cross-plugin --json
 ```
 
 `paths` shows the state dir (`state_dir`, `state_dir_source`) and the files in it: `profile.md` (your memory), `feedback.jsonl`, `usage-events.jsonl` and `audits/`, plus the Claude Code counters file that `usage` reads (`claude_counters_file`). Whether what you write there lasts (`paths` prints a `note:` when it may not, and so, on stderr, do `feedback add`, `report --save` and any `usage` or `report` run that records new events):
-- `state_dir_source` is `default` and the path is under `/root`: you are in a cloud container, and everything you write is lost when the session ends. Say so in your reply and suggest attaching the claude-skill-master repo (its `registry/` becomes the state dir automatically).
+- `state_dir_source` is `default` in a cloud session (`CLAUDE_CODE_REMOTE` is `true`): you are in a cloud container, and everything you write is lost when the session ends. Say so in your reply and suggest attaching the claude-skill-master repo (its `registry/` becomes the state dir automatically).
 - `state_dir_source` is `registry checkout` in a cloud session (`CLAUDE_CODE_REMOTE` is `true`, and checkouts live under `/home/user`): every session starts from a fresh clone, so your changes survive only if they are committed and pushed. End your reply with the list of files you changed and say that they need a commit and a push. Never commit or push yourself.
 
 ## Applying changes
