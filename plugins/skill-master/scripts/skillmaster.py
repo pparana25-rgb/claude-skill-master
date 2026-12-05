@@ -2297,14 +2297,16 @@ def print_parse_health(ph):
 
 _EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 _EVENT_TEXT = ("session", "project", "kind", "name", "source")
+_EVENT_KINDS = ("skill", "agent", "mcp", "session")  # every kind iter_transcript_events yields
 
 
 def _event_time(e, latest):
-    """The time of a usage record, or None when the record is not one this tool writes: its ts does not
-    parse to a time from 1970 to `latest`, or a text field holds something else. The ledger is
-    append-only, so a bad record is skipped on every read: a year-9999 marker would overflow its day's
-    end, and a session that is a list cannot be counted."""
-    if not isinstance(e, dict) or not all(isinstance(e.get(k, ""), str) for k in _EVENT_TEXT):
+    """The time of a usage record, or None when the record is not one this tool writes: its kind is not
+    one of _EVENT_KINDS, its ts does not parse to a time from 1970 to `latest`, or a text field holds
+    something else. The ledger is append-only, so a bad record is skipped on every read: a year-9999
+    marker would overflow its day's end, and a session that is a list or a missing kind cannot be counted."""
+    if not isinstance(e, dict) or e.get("kind") not in _EVENT_KINDS \
+            or not all(isinstance(e.get(k, ""), str) for k in _EVENT_TEXT):
         return None
     t = parse_ts(e.get("ts"))
     return t if t is not None and _EPOCH <= t <= latest else None

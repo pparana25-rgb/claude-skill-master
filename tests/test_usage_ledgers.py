@@ -888,6 +888,20 @@ class OutOfRangeValueTests(unittest.TestCase):
             self.ok(*argv)
         self.assertEqual(self.h.ledger.read_bytes(), before, "the append-only ledger is never rewritten")
 
+    def test_a_ledger_record_without_a_kind_is_skipped_and_counted(self):
+        # a missing key read as "" and passed the text check; usage_stats then added None to a str
+        good = {"ts": ago(1), "session": "s1", "project": "", "kind": "skill", "name": "alpha:tdd", "source": "model"}
+        kindless = {k: v for k, v in dict(good, name="foo").items() if k != "kind"}
+        wt(self.h.ledger, "".join(json.dumps(r) + "\n" for r in (good, kindless)))
+        before = self.h.ledger.read_bytes()
+        st = self.h.usage("--no-record")
+        self.assertEqual(st["ledger"]["skipped_lines"], 1)
+        self.assertEqual([(r["id"], r["uses"]) for r in st["items"]], [("alpha:tdd", 1)])
+        for argv in (("usage", "--no-record"), ("report", "--no-record"), ("report", "--json", "--no-record"),
+                     ("usage",), ("report",)):
+            self.ok(*argv)
+        self.assertEqual(self.h.ledger.read_bytes(), before, "the append-only ledger is never rewritten")
+
     def test_a_session_id_that_is_not_text_is_recorded_as_the_files_session(self):
         self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(1), session=["a"])])
         self.assertEqual([(r["id"], r["sessions"]) for r in self.h.usage()["items"]], [("alpha:tdd", 1)])
