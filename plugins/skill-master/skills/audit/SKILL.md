@@ -22,7 +22,7 @@ py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" project-disable '<key>' ...
 py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" project-disable '<key>' ... --project-dir '<repo>' --apply
 ```
 
-Values go in single quotes; if one would contain a single quote, `$`, a backtick or a newline, do not run the command.
+Values go in single quotes. If a key would contain a single quote, `$`, a backtick or a newline, do not run the command. A path may contain a single quote: write each `'` as `'\''` in Bash and as `''` in PowerShell. Never run one that contains a newline.
 
 What it prints:
 - `no change:` the keys are already off; nothing was written.

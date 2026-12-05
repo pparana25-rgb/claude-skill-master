@@ -246,6 +246,54 @@ class HeredocTests(unittest.TestCase):
                 for flag in re.findall(r"--(?:skill|agent|verdict|project) (\S+)", text):
                     self.assertTrue(flag.startswith("'"), flag)
 
+    PATH_RULE = ("A path may contain a single quote: write each `'` as `'\\''` in Bash and as `''` in PowerShell. "
+                 "Never run one that contains a newline.")
+
+    def test_a_path_with_a_single_quote_is_escaped_not_refused(self):
+        # A Windows profile folder takes the account name, which may hold an apostrophe: C:\\Users\\Dana O'Neil.
+        for path in (AGENT, AUDIT_SKILL):
+            with self.subTest(file=path.name):
+                self.assertIn(self.PATH_RULE, norm(read(path)))
+        repo = "/work/Dana O'Neil/repo"
+        lines = [line for line in read(AUDIT_SKILL).splitlines() if "project-disable" in line]
+        bash = [line for line in lines if line.startswith(LAUNCH) and "--apply" not in line]
+        ps = [line for line in lines if line.startswith(PS_LAUNCH) and "--apply" not in line]
+        self.assertTrue(bash and ps, lines)
+        # Bash: the rule's form, read as sh reads it (shlex), then by the CLI's own parser.
+        line = bash[0].replace("'<key>' ...", "'gamma@synced'").replace("'<repo>'", "'%s'" % repo.replace("'", "'\\''"))
+        (cmd, argv), = invocations(line)
+        args = sm.build_parser().parse_args(argv)
+        self.assertEqual((args.plugins, args.project_dir), (["gamma@synced"], repo))
+        # PowerShell: inside single quotes only '' is special and stands for one quote.
+        line = ps[0].replace("'<key>' ...", "'gamma@synced'").replace("'<repo>'", "'%s'" % repo.replace("'", "''"))
+        words = [m.group(1).replace("''", "'") if m.group(1) is not None else m.group(2)
+                 for m in re.finditer(r"'((?:[^']|'')*)'|(\S+)", line[len(PS_LAUNCH):])]
+        args = sm.build_parser().parse_args(words)
+        self.assertEqual((args.plugins, args.project_dir), (["gamma@synced"], repo))
+
+    @unittest.skipIf(os.name == "nt", "runs the skill's bash line with sh")
+    def test_the_escaped_path_runs_in_a_real_shell(self):
+        sh = shutil.which("sh")
+        if not sh:
+            self.skipTest("no sh")
+        line = next(line for line in read(AUDIT_SKILL).splitlines()
+                    if line.startswith(LAUNCH) and "project-disable" in line and "--apply" not in line)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "Dana O'Neil" / "repo"
+            repo.mkdir(parents=True)
+            script = (line.replace("${CLAUDE_PLUGIN_ROOT}", str(PLUGIN)).replace("'<key>' ...", "'gamma@synced'")
+                      .replace("'<repo>'", "'%s'" % str(repo).replace("'", "'\\''")))
+            env = dict(os.environ, HOME=str(base), USERPROFILE=str(base), CLAUDE_CONFIG_DIR=str(base / "claude"),
+                       SKILL_MASTER_HOME=str(base / "state"))
+            proc = subprocess.run([sh, "-c", script], cwd=str(base), env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=120)
+            out = proc.stdout.decode("utf-8", "replace")
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            self.assertIn(str(repo / ".claude" / "settings.json"), out)
+            self.assertIn("dry run - nothing written", out)
+            self.assertFalse((repo / ".claude").exists())
+
     @unittest.skipIf(os.name == "nt", "runs the skill's bash template with sh")
     def test_feedback_template_keeps_hostile_text_as_data(self):
         sh = shutil.which("sh")
@@ -860,7 +908,7 @@ class PromptCliAgreementTests(unittest.TestCase):
         for path in (AGENT, FEEDBACK_SKILL):
             with self.subTest(file=path.name, fallback="--note-file"):
                 self.assertRegex(norm(read(path)), r"Only if `feedback list` shows `\?` in a note[^.]*"
-                                                   r"`--note-file '<path>'` instead of `--stdin`, and delete the file "
+                                                   r"`--note-file '<path>'`(?: \([^)]*\))? instead of `--stdin`, and delete the file "
                                                    r"after the command")
         for path in (AGENT, FIND_SKILL):
             with self.subTest(file=path.name, fallback="none for search"):
