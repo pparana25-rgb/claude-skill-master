@@ -429,11 +429,14 @@ def find_project_root():
     return Path.cwd().resolve()
 
 
-def resolve_state_dir(explicit, claude_home):
-    """Where ledgers live. Order: --state-dir, $SKILL_MASTER_HOME, a checkout of the
-    claude-skill-master repo (registry/ with a marker file), then ~/.claude/skill-master."""
+def resolve_state_dir(explicit, claude_home, home_given=False):
+    """Where ledgers live. Order: --state-dir; <claude-home>/skill-master when --claude-home was
+    given (a run against a fake Claude home must not write into the real ledgers); $SKILL_MASTER_HOME;
+    a checkout of the claude-skill-master repo (registry/ with a marker file); ~/.claude/skill-master."""
     if explicit:
         return Path(explicit).expanduser(), "--state-dir"
+    if home_given:
+        return claude_home / "skill-master", "--claude-home"
     env = os.environ.get("SKILL_MASTER_HOME")
     if env:
         return Path(env).expanduser(), "SKILL_MASTER_HOME"
@@ -451,7 +454,7 @@ class Ctx:
         base = claude_home or os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")
         self.claude_home = Path(base).expanduser()
         self.project_root = Path(project).expanduser().resolve() if project else find_project_root()
-        self.state_dir, self.state_source = resolve_state_dir(state_dir, self.claude_home)
+        self.state_dir, self.state_source = resolve_state_dir(state_dir, self.claude_home, home_given=bool(claude_home))
 
     @property
     def feedback_file(self):
@@ -1751,7 +1754,8 @@ def build_parser():
     ap = argparse.ArgumentParser(prog="skillmaster", description=__doc__.split("\n\n")[0])
     ap.add_argument("--claude-home", help="Claude config dir (default: $CLAUDE_CONFIG_DIR or ~/.claude)")
     ap.add_argument("--project", help="project root (default: $CLAUDE_PROJECT_DIR, git toplevel, or cwd)")
-    ap.add_argument("--state-dir", help="ledger dir (default: $SKILL_MASTER_HOME, registry checkout, ~/.claude/skill-master)")
+    ap.add_argument("--state-dir", help="ledger dir (default: <claude-home>/skill-master when --claude-home is given, "
+                                        "else $SKILL_MASTER_HOME, registry checkout, ~/.claude/skill-master)")
     ap.add_argument("--version", action="version", version="skillmaster " + VERSION)
     sub = ap.add_subparsers(dest="cmd")
     sub.required = True

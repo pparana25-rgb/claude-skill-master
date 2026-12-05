@@ -463,5 +463,48 @@ class DefaultPathTests(unittest.TestCase):
                                  (self.base / "claude" / "skill-master", "default"))
 
 
+class ClaudeHomeIsolationTests(unittest.TestCase):
+    """A run against a fake --claude-home (tests, manual checks) must not write into the real ledgers."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name).resolve()
+        self.user = self.base / "user"  # stands in for the home folder, with a registry checkout in it
+        self.registry = self.user / "claude-skill-master" / "registry"
+        self.registry.mkdir(parents=True)
+        (self.registry / sm.REGISTRY_MARKER).write_text("", encoding="utf-8")
+        self.claude = self.base / "fake-claude"
+        self.env = {k: v for k, v in os.environ.items() if k not in ("SKILL_MASTER_HOME", "CLAUDE_CONFIG_DIR")}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ctx(self, claude_home=None, state_dir=None, **env):
+        with mock.patch.dict(os.environ, dict(self.env, **env), clear=True), \
+                mock.patch.object(sm.Path, "home", return_value=self.user):
+            return sm.Ctx(claude_home, self.base, state_dir)
+
+    def test_explicit_claude_home_keeps_state_beside_it(self):
+        for env in ({}, {"SKILL_MASTER_HOME": str(self.base / "real-state")}):
+            ctx = self.ctx(str(self.claude), **env)
+            self.assertEqual((ctx.state_dir, ctx.state_source), (self.claude / "skill-master", "--claude-home"), env)
+
+    def test_other_ways_of_choosing_keep_their_order(self):
+        self.assertEqual(self.ctx(str(self.claude), str(self.base / "explicit")).state_dir, self.base / "explicit")
+        ctx = self.ctx(SKILL_MASTER_HOME=str(self.base / "real-state"), CLAUDE_CONFIG_DIR=str(self.claude))
+        self.assertEqual(ctx.state_source, "SKILL_MASTER_HOME")
+        self.assertEqual(self.ctx(CLAUDE_CONFIG_DIR=str(self.claude)).state_dir, self.registry)
+
+    def test_cli_run_with_a_fake_claude_home_writes_beside_it(self):
+        env = isolated_env(self.base, HOME=str(self.user), USERPROFILE=str(self.user))
+        code, out, err = run_cli(["--claude-home", self.claude, "--project", self.base, "feedback", "add",
+                                  "--skill", "none", "--verdict", "missing", "--note", "manual test", "--agent", "t"],
+                                 self.base, env)
+        self.assertEqual(code, 0, err)
+        self.assertTrue((self.claude / "skill-master" / "feedback.jsonl").is_file())
+        self.assertFalse((self.registry / "feedback.jsonl").exists())
+        self.assertFalse(Path(env["SKILL_MASTER_HOME"]).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
