@@ -827,6 +827,7 @@ def load_plugin(root, origin, extra):
         "enabled": enabled,
         "enabled_reason": "",
         "required": False,
+        "shadowed_by": None,
         "_default_enabled": pj.get("defaultEnabled") is not False,
         "version": text_of(pj.get("version")),
         "description": one_line(pj.get("description") or extra.get("catalog_description") or ""),
@@ -973,6 +974,7 @@ def discover_plugins(ctx, settings):
                         _set_state(p, True, "required by your organization on claude.ai", True)
                     else:
                         _set_state(p, *_settings_state(settings, p, *_manifest_default(p)))
+                    p["_rank"] = 3
                     plugins.append(p)
     proot = plugins_root(ctx)
     in_place = _in_place_plugins(proot)
@@ -1000,6 +1002,7 @@ def discover_plugins(ctx, settings):
         })
         installed_for = None if covering else ", ".join(sorted({str(e.get("projectPath")) for e in recs if e.get("projectPath")}))
         _set_state(p, *_marketplace_state(settings, key, bool(covering), key in in_place, installed_for))
+        p["_rank"] = 1
         plugins.append(p)
     cache = proot / "cache"
     if not records and cache.is_dir():  # older layouts: cache/<marketplace>/<plugin>/<version>/
@@ -1012,6 +1015,7 @@ def discover_plugins(ctx, settings):
                 p = load_plugin(v, pdir.parent.name, {"key": pdir.name + "@" + pdir.parent.name,
                                                       "marketplace": pdir.parent.name})
                 _set_state(p, *_marketplace_state(settings, p["key"], True, False, None))
+                p["_rank"] = 1
                 plugins.append(p)
     skills_root = ctx.claude_home / "skills"
     if skills_root.is_dir():
@@ -1019,13 +1023,35 @@ def discover_plugins(ctx, settings):
             if d.is_dir() and d.name != "synced" and (d / ".claude-plugin" / "plugin.json").is_file():
                 p = load_plugin(d, "skills-dir", {})
                 _set_state(p, *_settings_state(settings, p, *_manifest_default(p)))
+                p["_rank"] = 2
                 plugins.append(p)
     uniq, seen = [], set()
     for p in plugins:
         if p["path"] not in seen:
             seen.add(p["path"])
             uniq.append(p)
+    _resolve_name_conflicts(uniq, settings)
     return uniq
+
+
+def _resolve_name_conflicts(plugins, settings):
+    """When enabled plugins of different origins share a manifest name, Claude Code loads one: an id listed
+    in managed enabledPlugins, then an installed marketplace plugin, then a skills-dir plugin, then a synced
+    one; the others are not loaded (code.claude.com/docs/en/plugins/loading.md#name-conflicts). Copies of
+    equal rank all load, e.g. two marketplace copies (only one runs its hooks)."""
+    managed = settings.managed_keys
+    groups = defaultdict(list)
+    for p in plugins:
+        if p["enabled"]:
+            groups[p["name"]].append((0 if p["key"] in managed else p["_rank"], p))
+    for same in groups.values():
+        best = min(r for r, _ in same)
+        winner = next(p for r, p in same if r == best)
+        for r, p in same:
+            if r > best:
+                _set_state(p, False, "not loaded: Claude Code loads %s instead (same plugin name)" % winner["key"],
+                           p["required"])
+                p["shadowed_by"] = winner["key"]
 
 
 def standalone_items(ctx, issues=None, sync_skills=True):
@@ -1671,6 +1697,7 @@ def cmd_report(ctx, a):
             "enabled": p["enabled"],
             "enabled_reason": p["enabled_reason"],
             "required": p["required"],
+            "shadowed_by": p["shadowed_by"],
             "skills": p["counts"].get("skill", 0),
             "commands": p["counts"].get("command", 0),
             "agents": p["counts"].get("agent", 0),

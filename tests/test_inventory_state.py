@@ -375,5 +375,71 @@ class RequiredPluginTests(Home):
         self.assertTrue(row["enabled"])
 
 
+class NameConflictTests(Home):
+    """When enabled plugins of different origins share a manifest name, Claude Code loads one copy: an id in
+    managed enabledPlugins, then an installed marketplace plugin, then a skills-dir plugin, then a synced one
+    (plugins/loading.md#name-conflicts). Two marketplace copies both load ('Hooks when two enabled plugins
+    share a name')."""
+
+    def test_an_installed_marketplace_copy_shadows_the_synced_copy(self):
+        self.synced("tool")
+        self.marketplace("tool@mkt")
+        self.settings("user", {"enabledPlugins": {"tool@mkt": True}})
+        ps = self.plugins()
+        self.assertTrue(ps["tool@mkt"]["enabled"])
+        self.assertIsNone(ps["tool@mkt"]["shadowed_by"])
+        self.assertFalse(ps["tool@synced"]["enabled"])
+        self.assertEqual(ps["tool@synced"]["shadowed_by"], "tool@mkt")
+        self.assertIn("tool@mkt", ps["tool@synced"]["enabled_reason"])
+        self.assertEqual(self.search("does", "one", "thing"), ["tool:s"], "one hit, not one per copy")
+        self.assertEqual(len([i for i in self.inv()["items"] if i["enabled"]]), 1, "listed once")
+        code, out, err = self.cli("overlaps", "--json", "--threshold", "0.1")
+        self.assertEqual(json.loads(out)["clusters"], [], "a shadowed copy is no overlap partner")
+        code, out, err = self.cli("report", "--json", "--no-record")
+        report = json.loads(out)
+        self.assertEqual({r["key"]: r for r in report["plugins"]}["tool@synced"]["shadowed_by"], "tool@mkt")
+        self.assertEqual(report["totals"]["enabled_plugins"], 1)
+
+    def test_a_disabled_copy_shadows_nothing(self):
+        self.synced("tool")
+        self.marketplace("tool@mkt")  # installed, but no enabledPlugins entry: off
+        ps = self.plugins()
+        self.assertTrue(ps["tool@synced"]["enabled"])
+        self.assertIsNone(ps["tool@synced"]["shadowed_by"])
+        self.assertEqual(self.search("does", "one", "thing"), ["tool:s"])
+
+    def test_skills_dir_beats_synced_and_marketplace_beats_both(self):
+        self.synced("tool")
+        self.skills_dir("tool")
+        ps = self.plugins()
+        self.assertTrue(ps["tool@skills-dir"]["enabled"])
+        self.assertEqual(ps["tool@synced"]["shadowed_by"], "tool@skills-dir")
+        self.marketplace("tool@mkt")
+        self.settings("user", {"enabledPlugins": {"tool@mkt": True}})
+        ps = self.plugins()
+        self.assertTrue(ps["tool@mkt"]["enabled"])
+        self.assertEqual(ps["tool@skills-dir"]["shadowed_by"], "tool@mkt")
+        self.assertEqual(ps["tool@synced"]["shadowed_by"], "tool@mkt")
+
+    def test_a_copy_listed_in_managed_settings_wins(self):
+        self.synced("tool")
+        self.marketplace("tool@mkt")
+        self.settings("user", {"enabledPlugins": {"tool@mkt": True}})
+        self.settings("managed", {"enabledPlugins": {"tool@synced": True}})
+        ps = self.plugins()
+        self.assertTrue(ps["tool@synced"]["enabled"])
+        self.assertEqual(ps["tool@mkt"]["shadowed_by"], "tool@synced")
+
+    def test_manifest_names_are_compared_and_equal_ranks_all_load(self):
+        self.marketplace("a@one", name="tool")
+        self.marketplace("b@two", name="tool")
+        self.synced("tool")
+        self.settings("user", {"enabledPlugins": {"a@one": True, "b@two": True}})
+        ps = self.plugins()
+        self.assertTrue(ps["a@one"]["enabled"])
+        self.assertTrue(ps["b@two"]["enabled"])
+        self.assertEqual(ps["tool@synced"]["shadowed_by"], "a@one")
+
+
 if __name__ == "__main__":
     unittest.main()
