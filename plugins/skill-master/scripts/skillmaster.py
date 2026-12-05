@@ -2346,8 +2346,8 @@ def _print_report(ctx, a, inv, us, report, rows, fb):
 
 # --------------------------------------------------------------------------- inventory / search / paths / project-disable
 
-INVENTORY_HINT = ("Narrow it with --plugin <name or key> (repeatable), or leave out --items; --save writes all of "
-                  "it to inventory.json in the state dir, to read in parts.")
+INVENTORY_HINT = ("Narrow it with --plugin <name or key> (repeatable), or leave out %s; --save writes all of it to "
+                  "inventory.json in the state dir, to read in parts.")
 REPORT_HINT = ("Narrow it with --plugin <name or key> (repeatable); --save writes all of it to snapshots/ in the "
                "state dir, to read in parts.")
 
@@ -2389,11 +2389,12 @@ def cmd_inventory(ctx, a):
                      issues=[x for x in inv["issues"] if x["id"] in _issue_ids(ps, st)],
                      plugin_filter=sorted(set(a.plugin)))
     if a.json:
-        emit_json(clean_data(dict(strip_private(shown), notice=DATA_NOTICE)), INVENTORY_HINT, ensure_ascii=False)
+        emit_json(clean_data(dict(strip_private(shown), notice=DATA_NOTICE)), INVENTORY_HINT % "--json for the summary",
+                  ensure_ascii=False)
         return 0
     ps = inv["plugins"]
     kinds = Counter(i["kind"] for i in inv["items"])
-    with emitted(INVENTORY_HINT):
+    with emitted(INVENTORY_HINT % "--items"):
         print(DATA_NOTICE)
         print("%d plugins (%d enabled) | %d skills | %d commands | %d agents | %d standalone (claude.ai/user/project)" % (
             len(ps), sum(p["enabled"] for p in ps), kinds["skill"], kinds["command"], kinds["agent"], len(inv["standalone"])))

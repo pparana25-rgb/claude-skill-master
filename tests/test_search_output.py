@@ -652,6 +652,8 @@ class OutputSizeTests(Home):
         self.assertGreater(len(overlaps), 30000)
         self.assertEqual(next(iter(json.loads(overlaps))), "output_note")
         self.assertIn("--threshold", json.loads(overlaps)["output_note"])
+        inventory = json.loads(self.cli("inventory", "--json")[1])
+        self.assertIn("leave out --json", inventory["output_note"])
         small = self.cli("inventory", "--items", "--plugin", "plug001")[1]
         self.assertNotIn("characters: more than", small)
         self.assertNotIn("output_note", self.cli("inventory", "--json", "--plugin", "plug001")[1])
