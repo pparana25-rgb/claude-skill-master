@@ -457,6 +457,7 @@ class Ctx:
     def __init__(self, claude_home=None, project=None, state_dir=None):
         base = claude_home or os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")
         self.claude_home = Path(base).expanduser()
+        self.home_given = bool(claude_home)
         self.project_root = Path(project).expanduser().resolve() if project else find_project_root()
         self.state_dir, self.state_source = resolve_state_dir(state_dir, self.claude_home, home_given=bool(claude_home))
 
@@ -491,19 +492,78 @@ def settings_files(ctx):
     ]
 
 
-def enabled_state(ctx):
-    """Merge enabledPlugins key by key (user < project < local < managed)."""
-    merged, sync = {}, True
-    for _, f in settings_files(ctx):
-        d = load_json(f, bom="settings")
-        if not isinstance(d, dict):
-            continue
-        ep = d.get("enabledPlugins")
-        if isinstance(ep, dict):
-            merged.update(ep)
-        if d.get("syncClaudeAiPlugins") is False:
-            sync = False
-    return merged, sync
+def managed_settings_dropins():
+    """managed-settings.d/*.json beside managed-settings.json, in name order. Claude Code merges them after
+    that file and ignores hidden files and other extensions (code.claude.com/docs/en/managed-settings.md)."""
+    d = managed_settings_file().parent / "managed-settings.d"
+    try:
+        names = sorted(p.name for p in d.iterdir())
+    except OSError:
+        return []
+    return [d / n for n in names if n.endswith(".json") and not n.startswith(".") and (d / n).is_file()]
+
+
+def settings_sources(ctx):
+    """Every settings file this tool reads, lowest precedence first. Managed policy from MDM (a macOS
+    profile, the Windows registry) or from claude.ai server-managed settings is not read."""
+    return settings_files(ctx) + [("managed", p) for p in managed_settings_dropins()]
+
+
+class Settings:
+    """The settings files of one project, merged the way Claude Code merges them."""
+
+    def __init__(self, ctx):
+        self.layers = []  # (scope, dict), lowest precedence first
+        for scope, path in settings_sources(ctx):
+            d = load_json(path, bom="settings")
+            if isinstance(d, dict):
+                self.layers.append((scope, d))
+        # enabledPlugins merges key by key; for each id the highest-precedence file that names it decides
+        # (code.claude.com/docs/en/plugins/loading.md#find-where-a-plugin-is-enabled)
+        self.enabled = {}  # plugin key -> (bool, scope)
+        self.true_in = defaultdict(set)  # plugin key -> scopes whose file sets it true
+        for scope, d in self.layers:
+            ep = d.get("enabledPlugins")
+            for k, v in (ep.items() if isinstance(ep, dict) else ()):
+                if isinstance(v, bool):
+                    self.enabled[k] = (v, scope)
+                    if v:
+                        self.true_in[k].add(scope)
+
+    def value(self, key, valid):
+        """The value of a single-valued key from the highest-precedence file that sets it validly."""
+        out = None
+        for _, d in self.layers:
+            if key in d and valid(d[key]):
+                out = d[key]
+        return out
+
+    def sync_off(self, key):
+        """The scope whose `false` turns syncClaudeAiPlugins or syncClaudeAiSkills off, or None. A false in
+        user, local or managed settings counts; Claude Code ignores one in the project's .claude/settings.json
+        (code.claude.com/docs/en/settings.md)."""
+        for scope, d in self.layers:
+            if scope != "project" and d.get(key) is False:
+                return scope
+        return None
+
+    @property
+    def managed_keys(self):
+        out = set()
+        for scope, d in self.layers:
+            if scope == "managed" and isinstance(d.get("enabledPlugins"), dict):
+                out.update(d["enabledPlugins"])
+        return out
+
+
+def plugins_root(ctx):
+    """Where installed_plugins.json and cache/ live: $CLAUDE_CODE_PLUGIN_CACHE_DIR, else <claude home>/plugins
+    (synced/ stays under the latter; code.claude.com/docs/en/plugins/loading.md#find-plugins-on-disk). An
+    explicit --claude-home ignores the variable, so a run against a fake home reads no real plugin cache."""
+    env = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR")
+    if env and not ctx.home_given:
+        return Path(env).expanduser()
+    return ctx.claude_home / "plugins"
 
 
 # --------------------------------------------------------------------------- inventory
@@ -723,11 +783,13 @@ def _plugin_mcp(root, pj, issues=None):
     return list(servers.values())
 
 
-def load_plugin(root, origin, emap, extra):
-    pj = load_json(root / ".claude-plugin" / "plugin.json") or {}
+def load_plugin(root, origin, extra):
+    """One plugin's metadata and items. Whether it is enabled is set afterwards, with _set_state."""
+    pj = load_json(root / ".claude-plugin" / "plugin.json")
+    pj = pj if isinstance(pj, dict) else {}
     name = str(pj.get("name") or root.name)
-    key = name + "@" + origin
-    enabled = (emap.get(key, True) is not False) and not extra.get("force_disabled")
+    key = extra.get("key") or (name + "@" + origin)
+    enabled = True
     items, seen, issues = [], set(), []
 
     def add(f, kind, base):
@@ -763,6 +825,8 @@ def load_plugin(root, origin, emap, extra):
         "key": key,
         "origin": origin,
         "enabled": enabled,
+        "enabled_reason": "",
+        "_default_enabled": pj.get("defaultEnabled") is not False,
         "version": text_of(pj.get("version")),
         "description": one_line(pj.get("description") or extra.get("catalog_description") or ""),
         "path": str(root),
@@ -778,8 +842,22 @@ def load_plugin(root, origin, emap, extra):
     }
 
 
-def discover_plugins(ctx, emap, sync_enabled):
+def _set_state(p, enabled, reason):
+    p["enabled"], p["enabled_reason"] = bool(enabled), reason
+    for it in p["items"]:
+        it["enabled"] = p["enabled"]
+
+
+def _settings_state(settings, p, default, default_reason):
+    v = settings.enabled.get(p["key"])
+    if v is not None:
+        return v[0], "enabledPlugins %s in %s settings" % ("true" if v[0] else "false", v[1])
+    return default, default_reason
+
+
+def discover_plugins(ctx, settings):
     plugins = []
+    sync_off = settings.sync_off("syncClaudeAiPlugins")
     synced = ctx.claude_home / "plugins" / "synced"
     if synced.is_dir():
         for acct in sorted(synced.iterdir()):
@@ -791,14 +869,19 @@ def discover_plugins(ctx, emap, sync_enabled):
                 if d.is_dir() and (d / ".claude-plugin" / "plugin.json").is_file():
                     meta = load_json(acct / (d.name + ".meta.json")) or {}
                     m = mf.get(d.name, {})
-                    plugins.append(load_plugin(d, "synced", emap, {
+                    p = load_plugin(d, "synced", {
                         "updated_at": m.get("updatedAt"),
                         "marketplace": meta.get("marketplace_name") or m.get("marketplaceName"),
                         "catalog_description": m.get("description"),
-                        "force_disabled": not sync_enabled,
-                    }))
+                    })
+                    if sync_off:
+                        _set_state(p, False, "syncClaudeAiPlugins false in %s settings" % sync_off)
+                    else:
+                        _set_state(p, *_settings_state(settings, p, True, "on by default"))
+                    plugins.append(p)
     entries = []
-    ip = load_json(ctx.claude_home / "plugins" / "installed_plugins.json")
+    proot = plugins_root(ctx)
+    ip = load_json(proot / "installed_plugins.json")
     if isinstance(ip, dict) and isinstance(ip.get("plugins"), dict):
         for key, val in ip["plugins"].items():
             for e in as_list(val):
@@ -808,12 +891,14 @@ def discover_plugins(ctx, emap, sync_enabled):
         d = Path(e["installPath"]).expanduser()
         if d.is_dir():
             origin = key.split("@", 1)[1] if "@" in key else "marketplace"
-            plugins.append(load_plugin(d, origin, emap, {
+            p = load_plugin(d, origin, {
                 "updated_at": e.get("lastUpdated") or e.get("installedAt"),
                 "scope": e.get("scope"),
                 "marketplace": origin,
-            }))
-    cache = ctx.claude_home / "plugins" / "cache"
+            })
+            _set_state(p, *_settings_state(settings, p, True, "on by default"))
+            plugins.append(p)
+    cache = proot / "cache"
     if not entries and cache.is_dir():  # older layouts: cache/<marketplace>/<plugin>/<version>/
         for pdir in sorted(cache.glob("*/*")):
             if not pdir.is_dir():
@@ -821,12 +906,16 @@ def discover_plugins(ctx, emap, sync_enabled):
             vers = [v for v in pdir.iterdir() if v.is_dir() and (v / ".claude-plugin" / "plugin.json").is_file()]
             if vers:
                 v = max(vers, key=lambda x: x.stat().st_mtime)
-                plugins.append(load_plugin(v, pdir.parent.name, emap, {"marketplace": pdir.parent.name}))
+                p = load_plugin(v, pdir.parent.name, {"marketplace": pdir.parent.name})
+                _set_state(p, *_settings_state(settings, p, True, "on by default"))
+                plugins.append(p)
     skills_root = ctx.claude_home / "skills"
     if skills_root.is_dir():
         for d in sorted(skills_root.iterdir()):
             if d.is_dir() and d.name != "synced" and (d / ".claude-plugin" / "plugin.json").is_file():
-                plugins.append(load_plugin(d, "skills-dir", emap, {}))
+                p = load_plugin(d, "skills-dir", {})
+                _set_state(p, *_settings_state(settings, p, True, "on by default"))
+                plugins.append(p)
     uniq, seen = [], set()
     for p in plugins:
         if p["path"] not in seen:
@@ -835,7 +924,7 @@ def discover_plugins(ctx, emap, sync_enabled):
     return uniq
 
 
-def standalone_items(ctx, issues=None):
+def standalone_items(ctx, issues=None, sync_skills=True):
     issues = [] if issues is None else issues
     items = []
     synced = ctx.claude_home / "skills" / "synced"
@@ -852,7 +941,7 @@ def standalone_items(ctx, issues=None):
                 if d.is_dir() and (d / "SKILL.md").is_file():
                     m = meta.get(d.name, {})
                     ns = "anthropic-skills" if str(m.get("source") or "anthropic").startswith("anthropic") else None
-                    it = make_item(d / "SKILL.md", "skill", ns=ns, origin="claude.ai")
+                    it = make_item(d / "SKILL.md", "skill", ns=ns, origin="claude.ai", enabled=sync_skills)
                     it["updated_at"] = m.get("updatedAt")
                     items.append(it)
     roots = [("user", ctx.claude_home)]
@@ -883,16 +972,18 @@ def standalone_items(ctx, issues=None):
 
 
 def build_inventory(ctx):
-    emap, sync = enabled_state(ctx)
-    plugins = discover_plugins(ctx, emap, sync)
+    settings = Settings(ctx)
+    plugins = discover_plugins(ctx, settings)
     project_issues = []
-    standalone = standalone_items(ctx, project_issues)
+    sync_skills = not settings.sync_off("syncClaudeAiSkills")
+    standalone = standalone_items(ctx, project_issues, sync_skills=sync_skills)
     items = [i for p in plugins for i in p["items"]] + standalone
     return {
         "generated": iso(now_utc()),
         "claude_home": str(ctx.claude_home),
         "project_root": str(ctx.project_root),
-        "sync_claude_ai_plugins": sync,
+        "sync_claude_ai_plugins": not settings.sync_off("syncClaudeAiPlugins"),
+        "sync_claude_ai_skills": sync_skills,
         "plugins": plugins,
         "standalone": standalone,
         "items": items,
@@ -1650,7 +1741,8 @@ def cmd_paths(ctx, a):
         "project_root": str(ctx.project_root),
         "transcripts_root": str(ctx.claude_home / "projects"),
         "transcript_files": len(files),
-        "settings_files": {"%s:%s" % (k, p): p.is_file() for k, p in settings_files(ctx)},
+        "settings_files": {"%s:%s" % (k, p): p.is_file() for k, p in settings_sources(ctx)},
+        "plugins_root": str(plugins_root(ctx)),
         "synced_plugins_root": str(ctx.claude_home / "plugins" / "synced"),
         "script": str(Path(__file__).resolve()),
     }

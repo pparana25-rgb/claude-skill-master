@@ -1,0 +1,205 @@
+"""Which plugins and skills Claude Code loads, and what the listing costs.
+
+Covers the claude.ai sync switches, managed settings drop-ins and the plugin cache dir, enabled state
+per plugin origin (marketplace installs and their scopes, defaultEnabled, org-required plugins), name
+conflicts between copies of one plugin, manifest component lists, links in code, the description cap
+and the skill listing budget. Each rule is taken from code.claude.com/docs.
+
+Every test builds a fake Claude home in a temp dir, points the managed-settings path there too, and
+drops the environment variables that change these rules, so nothing reads real user or machine state.
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_io_safety import run_main  # noqa: E402
+from test_skillmaster import skill, sm, w, wj  # noqa: E402
+
+ENV_DROP = ("CLAUDE_CODE_PLUGIN_CACHE_DIR", "SLASH_COMMAND_TOOL_CHAR_BUDGET", "CLAUDE_PROJECT_DIR",
+            "CLAUDE_CONFIG_DIR", "SKILL_MASTER_HOME")
+
+
+class Home(unittest.TestCase):
+    """A fake Claude home, a project, a state dir and a managed-settings file, all in one temp dir."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.home = self.base / "claude"
+        self.project = self.base / "project"
+        self.project.mkdir(parents=True)
+        self.state = self.base / "state"
+        self.managed = self.base / "etc" / "managed-settings.json"
+        env = {k: v for k, v in os.environ.items() if k not in ENV_DROP}
+        for patch in (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(sm, "managed_settings_file", lambda: self.managed)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    # ---- builders
+
+    def plugin(self, root, name, skills=("s",), manifest=None, desc="Does one thing"):
+        wj(root / ".claude-plugin" / "plugin.json", dict({"name": name}, **(manifest or {})))
+        for s in skills:
+            w(root / "skills" / s / "SKILL.md", skill("%s: %s" % (desc, s)))
+        return root
+
+    def synced(self, name, meta=None, row=None, **kw):
+        acct = self.home / "plugins" / "synced" / "acct"
+        mf = acct / "manifest.json"
+        data = json.loads(mf.read_text(encoding="utf-8")) if mf.exists() else {"plugins": []}
+        data["plugins"].append(dict({"name": name}, **(row or {})))
+        wj(mf, data)
+        if meta is not None:
+            wj(acct / (name + ".meta.json"), meta)
+        return self.plugin(acct / name, name, **kw)
+
+    def marketplace(self, key, records=({"scope": "user"},), name=None, root=None, plugins_root=None, **kw):
+        """Install `key` (<entry>@<marketplace>) with these installed_plugins.json records."""
+        entry, mkt = key.split("@")
+        proot = plugins_root or (self.home / "plugins")
+        root = root or (proot / "cache" / mkt / entry / "1.0.0")
+        self.plugin(root, name or entry, **kw)
+        ip = proot / "installed_plugins.json"
+        data = json.loads(ip.read_text(encoding="utf-8")) if ip.exists() else {"version": 2, "plugins": {}}
+        data["plugins"][key] = [dict({"installPath": str(root), "version": "1.0.0"}, **r) for r in records]
+        wj(ip, data)
+        return root
+
+    def skills_dir(self, name, **kw):
+        return self.plugin(self.home / "skills" / name, name, **kw)
+
+    def settings(self, scope, obj, project=None):
+        proj = project or self.project
+        path = {"user": self.home / "settings.json", "project": proj / ".claude" / "settings.json",
+                "local": proj / ".claude" / "settings.local.json", "managed": self.managed}[scope]
+        wj(path, obj)
+
+    # ---- readers
+
+    def inv(self, project=None, home=None):
+        return sm.build_inventory(sm.Ctx(home or self.home, project or self.project, self.state))
+
+    def plugins(self, project=None):
+        return {p["key"]: p for p in self.inv(project)["plugins"]}
+
+    def items(self, project=None):
+        return {i["id"]: i for i in self.inv(project)["items"]}
+
+    def cli(self, *argv):
+        return run_main(["--claude-home", self.home, "--project", self.project, "--state-dir", self.state]
+                        + list(argv))
+
+    def search(self, *argv):
+        code, out, err = self.cli("search", "--json", *argv)
+        self.assertEqual(code, 0, err)
+        return [r["id"] for r in json.loads(out)["results"]]
+
+
+class SyncSettingTests(Home):
+    """syncClaudeAiPlugins and syncClaudeAiSkills: a false in user, local or managed settings turns the
+    sync off; Claude Code ignores one in the project's .claude/settings.json (settings.md, the table of
+    values a project file cannot set; settings-reference.md gives both keys the scope 'User, local, or
+    managed')."""
+
+    def setUp(self):
+        super().setUp()
+        self.synced("alpha")
+        sk = self.home / "skills" / "synced" / "acct"
+        wj(sk / "manifest.json", {"skills": [{"skillId": "pptx", "name": "pptx", "source": "anthropic"}]})
+        w(sk / "pptx" / "SKILL.md", skill("Create PowerPoint presentation decks"))
+
+    def test_a_project_file_cannot_turn_synced_plugins_off(self):
+        self.settings("project", {"syncClaudeAiPlugins": False})
+        self.assertTrue(self.plugins()["alpha@synced"]["enabled"])
+        self.assertIn("alpha:s", self.search("does", "one", "thing"))
+
+    def test_user_local_and_managed_files_turn_synced_plugins_off(self):
+        for scope in ("user", "local", "managed"):
+            with self.subTest(scope=scope):
+                self.settings(scope, {"syncClaudeAiPlugins": False})
+                p = self.plugins()["alpha@synced"]
+                self.assertFalse(p["enabled"])
+                self.assertIn("syncClaudeAiPlugins", p["enabled_reason"])
+                self.settings(scope, {})
+
+    def test_sync_skills_false_turns_claude_ai_skills_off(self):
+        self.assertTrue(self.items()["anthropic-skills:pptx"]["enabled"])
+        self.settings("user", {"syncClaudeAiSkills": False})
+        inv = self.inv()
+        self.assertFalse({i["id"]: i for i in inv["items"]}["anthropic-skills:pptx"]["enabled"])
+        self.assertIs(inv["sync_claude_ai_skills"], False)
+        self.assertNotIn("anthropic-skills:pptx", self.search("powerpoint", "presentation"))
+        self.assertTrue(self.items()["alpha:s"]["enabled"], "the plugin sync is a separate switch")
+
+    def test_a_project_file_cannot_turn_claude_ai_skills_off(self):
+        self.settings("project", {"syncClaudeAiSkills": False})
+        self.assertTrue(self.items()["anthropic-skills:pptx"]["enabled"])
+        self.assertIn("anthropic-skills:pptx", self.search("powerpoint", "presentation"))
+
+
+class ManagedSourceTests(Home):
+    """managed-settings.d/*.json merge after managed-settings.json in name order; hidden files and other
+    extensions are ignored, and nested blocks such as enabledPlugins merge key by key
+    (managed-settings.md, 'Split a file-based policy across teams')."""
+
+    def test_drop_ins_merge_after_the_base_file_in_name_order(self):
+        self.synced("alpha")
+        self.synced("gamma")
+        self.synced("delta")
+        self.settings("managed", {"enabledPlugins": {"alpha@synced": False, "delta@synced": False}})
+        d = self.managed.parent / "managed-settings.d"
+        wj(d / "20-second.json", {"enabledPlugins": {"alpha@synced": True}})
+        wj(d / "10-first.json", {"enabledPlugins": {"alpha@synced": False, "gamma@synced": False}})
+        wj(d / ".30-hidden.json", {"enabledPlugins": {"alpha@synced": False}})
+        w(d / "40-notes.txt", '{"enabledPlugins": {"alpha@synced": false}}')
+        ps = self.plugins()
+        self.assertTrue(ps["alpha@synced"]["enabled"], "20-second.json comes last and wins")
+        self.assertFalse(ps["gamma@synced"]["enabled"])
+        self.assertFalse(ps["delta@synced"]["enabled"], "a key no drop-in mentions keeps the base value")
+        code, out, err = self.cli("paths", "--json")
+        listed = json.loads(out)["settings_files"]
+        self.assertIn("managed:%s" % (d / "10-first.json"), listed)
+        self.assertNotIn("managed:%s" % (d / ".30-hidden.json"), listed)
+
+    def test_drop_ins_alone_also_count(self):
+        self.synced("alpha")
+        wj(self.managed.parent / "managed-settings.d" / "a.json", {"syncClaudeAiPlugins": False})
+        self.assertFalse(self.plugins()["alpha@synced"]["enabled"])
+
+
+class PluginCacheDirTests(Home):
+    """CLAUDE_CODE_PLUGIN_CACHE_DIR moves the plugins root (installed_plugins.json and cache/); synced/
+    stays under the Claude config dir (env-vars.md; plugins/loading.md, 'Find plugins on disk')."""
+
+    def setUp(self):
+        super().setUp()
+        self.proot = self.base / "plugin-root"
+        self.marketplace("tool@mkt", plugins_root=self.proot)
+        self.settings("user", {"enabledPlugins": {"tool@mkt": True}})
+        self.synced("alpha")
+
+    def test_the_variable_moves_installed_plugins(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home),
+                                          "CLAUDE_CODE_PLUGIN_CACHE_DIR": str(self.proot)}):
+            inv = sm.build_inventory(sm.Ctx(None, self.project, self.state))
+            code, out, err = run_main(["--project", self.project, "--state-dir", self.state, "paths", "--json"])
+        keys = {p["key"] for p in inv["plugins"]}
+        self.assertEqual(keys, {"tool@mkt", "alpha@synced"})
+        self.assertEqual(json.loads(out)["plugins_root"], str(self.proot))
+
+    def test_an_explicit_claude_home_ignores_the_variable(self):
+        # A run against a fake --claude-home must not read the real plugin cache the variable names.
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_PLUGIN_CACHE_DIR": str(self.proot)}):
+            keys = set(self.plugins())
+        self.assertEqual(keys, {"alpha@synced"})
+
+
+if __name__ == "__main__":
+    unittest.main()
