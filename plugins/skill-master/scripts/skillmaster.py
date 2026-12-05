@@ -91,12 +91,42 @@ def parse_ts(s):
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
 
-def load_json(path):
+UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def read_json_text(path, bom="utf8"):
+    """Decode a JSON file the way Claude Code reads it, or None if it cannot be read.
+    bom="utf8": drop a leading UTF-8 BOM (plugin.json, manifests).
+    bom="settings": also read UTF-16LE behind its BOM (settings saved by Windows PowerShell 5.1).
+    bom="none": a BOM makes the file unreadable, as Claude Code treats a plugin's hooks and MCP files."""
     try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        if raw.startswith(UTF8_BOM):
+            return None if bom == "none" else raw[3:].decode("utf-8")
+        if bom == "settings" and raw.startswith(b"\xff\xfe"):
+            return raw[2:].decode("utf-16-le")
+        return raw.decode("utf-8")
     except (OSError, ValueError):
         return None
+
+
+def load_json(path, bom="utf8"):
+    text = read_json_text(path, bom)
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def has_utf8_bom(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(3) == UTF8_BOM
+    except OSError:
+        return False
 
 
 def read_text(path):
@@ -158,7 +188,7 @@ def read_jsonl(path):
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line)
+                    rec = json.loads(line.lstrip("\ufeff"))
                 except ValueError:
                     continue
                 if isinstance(rec, dict):
@@ -437,7 +467,7 @@ def enabled_state(ctx):
     """Merge enabledPlugins key by key (user < project < local < managed)."""
     merged, sync = {}, True
     for _, f in settings_files(ctx):
-        d = load_json(f)
+        d = load_json(f, bom="settings")
         if not isinstance(d, dict):
             continue
         ep = d.get("enabledPlugins")
@@ -568,12 +598,34 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
     return item
 
 
-def _plugin_hooks(root, pj):
+def _rel(path, root):
+    try:
+        return Path(path).relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _component_json(path, root, effect, issues):
+    """Load a plugin's hooks or MCP file. Claude Code cannot parse one that starts with a UTF-8 BOM
+    (`claude plugin validate`), so nothing in it loads: skip it and say so in the plugin's issues."""
+    if has_utf8_bom(path):
+        issues.append("bom-in-json: %s starts with a UTF-8 BOM, which Claude Code cannot parse: %s. "
+                      "Re-save it as UTF-8 without BOM." % (_rel(path, root), effect))
+        return None
+    return load_json(path, bom="none")
+
+
+_HOOKS_BOM = "its hooks do not run and the plugin may fail to load"
+_MCP_BOM = "none of its MCP servers load"
+
+
+def _plugin_hooks(root, pj, issues=None):
+    issues = [] if issues is None else issues
     sources = []
     default = root / "hooks" / "hooks.json"
     seen = set()
     if default.is_file():
-        sources.append(load_json(default))
+        sources.append(_component_json(default, root, _HOOKS_BOM, issues))
         seen.add(str(default.resolve()))
     for s in as_list(pj.get("hooks")):
         if isinstance(s, dict):
@@ -583,7 +635,7 @@ def _plugin_hooks(root, pj):
             key = str(p.resolve()) if p.exists() else str(p)
             if key not in seen and p.is_file():
                 seen.add(key)
-                sources.append(load_json(p))
+                sources.append(_component_json(p, root, _HOOKS_BOM, issues))
     out = []
     for src in sources:
         if not isinstance(src, dict):
@@ -604,11 +656,12 @@ def _plugin_hooks(root, pj):
     return out
 
 
-def _plugin_mcp(root, pj):
+def _plugin_mcp(root, pj, issues=None):
+    issues = [] if issues is None else issues
     servers = {}
-    sources = [load_json(root / ".mcp.json")]
+    sources = [_component_json(root / ".mcp.json", root, _MCP_BOM, issues)]
     for s in as_list(pj.get("mcpServers")):
-        sources.append(load_json(_resolve_rel(root, s)) if isinstance(s, str) else s)
+        sources.append(_component_json(_resolve_rel(root, s), root, _MCP_BOM, issues) if isinstance(s, str) else s)
     for src in sources:
         if not isinstance(src, dict):
             continue
@@ -632,7 +685,7 @@ def load_plugin(root, origin, emap, extra):
     name = str(pj.get("name") or root.name)
     key = name + "@" + origin
     enabled = (emap.get(key, True) is not False) and not extra.get("force_disabled")
-    items, seen = [], set()
+    items, seen, issues = [], set(), []
 
     def add(f, kind, base):
         try:
@@ -659,6 +712,7 @@ def load_plugin(root, origin, emap, extra):
     for p in _component_paths(root, pj.get("agents"), "agents"):
         for f in _md_files(p):
             add(f, "agent", p)
+    hooks, mcp = _plugin_hooks(root, pj, issues), _plugin_mcp(root, pj, issues)
     return {
         "name": name,
         "key": key,
@@ -670,10 +724,11 @@ def load_plugin(root, origin, emap, extra):
         "updated_at": extra.get("updated_at"),
         "marketplace": extra.get("marketplace"),
         "scope": extra.get("scope"),
-        "hooks": _plugin_hooks(root, pj),
-        "mcp_servers": _plugin_mcp(root, pj),
+        "hooks": hooks,
+        "mcp_servers": mcp,
         "counts": dict(Counter(i["kind"] for i in items)),
         "listing_tokens": sum(i["listing_tokens"] for i in items),
+        "issues": issues,
         "items": items,
     }
 
@@ -789,6 +844,8 @@ def build_inventory(ctx):
         "plugins": plugins,
         "standalone": standalone,
         "items": items,
+        # issues that belong to no single item, e.g. a plugin file Claude Code cannot load
+        "issues": [{"id": p["key"], "issues": p["issues"]} for p in plugins if p["issues"]],
         "notes": [
             "Skills bundled inside Claude Code itself (e.g. code-review, simplify, loop) are not on disk and are not listed.",
             "listing_tokens estimates each entry's always-on listing cost before budget cuts (chars/2.95 + 3; within ~7% of `claude plugin details`).",
@@ -1377,7 +1434,7 @@ def cmd_report(ctx, a):
             "feedback_negative": sum(v for k, v in f.items() if k in NEGATIVE),
             "feedback_positive": f.get("helpful", 0),
             "overlap_partners": sorted(partners.get(p["name"], set())),
-            "issues": sum(len(i["issues"]) for i in p["items"]),
+            "issues": sum(len(i["issues"]) for i in p["items"]) + len(p["issues"]),
             "version": p["version"],
             "updated_at": p["updated_at"],
             "marketplace": p["marketplace"],
@@ -1402,7 +1459,7 @@ def cmd_report(ctx, a):
         "hooks": {p["name"]: p["hooks"] for p in inv["plugins"] if p["hooks"]},
         "mcp": {p["name"]: p["mcp_servers"] for p in inv["plugins"] if p["mcp_servers"]},
         "overlap_clusters": [c for c in clusters if c["cross_plugin"]][:40],
-        "issues": [{"id": i["id"], "issues": i["issues"]} for i in inv["items"] if i["issues"]],
+        "issues": [{"id": i["id"], "issues": i["issues"]} for i in inv["items"] if i["issues"]] + inv["issues"],
         "feedback": {k: dict(v) for k, v in fb.items()},
         "standalone": [{"id": i["id"], "origin": i["origin"], "kind": i["kind"]} for i in inv["standalone"]],
     }
@@ -1570,10 +1627,15 @@ def cmd_project_disable(ctx, a):
         if not _PLUGIN_KEY_RE.match(k):
             die("bad plugin key %r: use <name>@<origin>, e.g. twilio-developer-kit@synced" % k)
     if target.exists():
-        data = load_json(target)
+        # parse and diff the same text: Claude Code also reads settings saved with a BOM
+        before = read_json_text(target, bom="settings")
+        try:
+            data = json.loads(before) if before is not None else None
+        except ValueError:
+            data = None
         if not isinstance(data, dict):
             die("%s is not a JSON object; refusing to edit it" % target)
-        before = read_text(target)
+        before = before.replace("\r\n", "\n")
     else:
         data, before = {}, ""
     ep = data.get("enabledPlugins")

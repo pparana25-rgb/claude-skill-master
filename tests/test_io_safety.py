@@ -18,9 +18,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_skillmaster import SCRIPT, sm  # noqa: E402
+from test_skillmaster import SCRIPT, Fixture, sm  # noqa: E402
 
 GIT = shutil.which("git")
+BOM = b"\xef\xbb\xbf"
+UTF16_BOM = b"\xff\xfe"
 
 
 def isolated_env(base, **extra):
@@ -138,6 +140,80 @@ class GitProjectRootTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(sm.subprocess, "run", lambda *a, **k: result):
                 self.assertEqual(sm.find_project_root(), Path.cwd().resolve())
+
+
+class ByteOrderMarkTests(unittest.TestCase):
+    """Claude Code drops a UTF-8 BOM from settings files and plugin.json, and also reads settings saved
+    as UTF-16LE with a BOM (Windows PowerShell 5.1's > and Out-File). It cannot parse a plugin's
+    hooks.json or .mcp.json that starts with a BOM (`claude plugin validate`)."""
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.acct = self.fx.home / "plugins" / "synced" / "acct"
+        self.settings = self.fx.project / ".claude" / "settings.json"
+
+    def tearDown(self):
+        self.fx.cleanup()
+
+    def plugins(self):
+        return {p["name"]: p for p in sm.build_inventory(self.fx.ctx())["plugins"]}
+
+    def test_plugin_json_with_a_bom_keeps_its_manifest_name(self):
+        pj = self.acct / "p2" / ".claude-plugin" / "plugin.json"
+        pj.write_bytes(BOM + pj.read_bytes())
+        ps = self.plugins()
+        self.assertEqual(sorted(ps), ["alpha", "beta", "gamma"])
+        self.assertFalse(ps["beta"]["enabled"], "the project's beta@synced: false applies")
+
+    def test_project_settings_with_a_utf8_bom_are_read(self):
+        self.settings.write_bytes(BOM + b'{"enabledPlugins": {"gamma@synced": false}}')
+        self.assertFalse(self.plugins()["gamma"]["enabled"])
+
+    def test_project_settings_in_utf16le_with_a_bom_are_read(self):
+        self.settings.write_bytes(UTF16_BOM + '{"enabledPlugins": {"gamma@synced": false}}'.encode("utf-16-le"))
+        self.assertFalse(self.plugins()["gamma"]["enabled"])
+
+    def test_feedback_line_after_a_bom_is_listed(self):
+        recs = [{"ts": "2026-12-01T00:00:00Z", "skill": "alpha:tdd", "verdict": "wrong", "note": "first"},
+                {"ts": "2026-12-02T00:00:00Z", "skill": "alpha:tdd", "verdict": "wrong", "note": "second"}]
+        self.fx.state.mkdir(parents=True, exist_ok=True)
+        (self.fx.state / "feedback.jsonl").write_bytes(BOM + "".join(json.dumps(r) + "\n" for r in recs).encode("utf-8"))
+        code, out = self.fx.run("feedback", "list", "--json")
+        self.assertEqual([r["note"] for r in json.loads(out)], ["first", "second"])
+
+    def test_project_disable_edits_settings_with_a_bom_and_writes_plain_utf8(self):
+        text = '{"enabledPlugins": {"beta@synced": false}}\n'
+        for raw in (BOM + text.encode("utf-8"), UTF16_BOM + text.encode("utf-16-le")):
+            self.settings.write_bytes(raw)
+            code, out = self.fx.run("project-disable", "gamma@synced", "--apply")
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("\ufeff", out, "the diff shows the same text the JSON was parsed from")
+            data = self.settings.read_bytes()
+            self.assertFalse(data.startswith(BOM) or data.startswith(UTF16_BOM))
+            self.assertEqual(json.loads(data.decode("utf-8")),
+                             {"enabledPlugins": {"beta@synced": False, "gamma@synced": False}})
+
+    def test_hooks_and_mcp_files_with_a_bom_load_nothing_and_are_flagged(self):
+        p1 = self.acct / "p1"
+        for f in (p1 / "hooks" / "hooks.json", p1 / ".mcp.json"):
+            f.write_bytes(BOM + f.read_bytes())
+        alpha = self.plugins()["alpha"]
+        self.assertEqual(alpha["hooks"], [])
+        self.assertEqual(alpha["mcp_servers"], [])
+        self.assertTrue(any("hooks.json" in i and "BOM" in i for i in alpha["issues"]), alpha["issues"])
+        self.assertTrue(any(".mcp.json" in i and "BOM" in i for i in alpha["issues"]), alpha["issues"])
+        code, out = self.fx.run("report", "--json", "--no-record")
+        rep = json.loads(out)
+        self.assertIn("alpha@synced", {x["id"] for x in rep["issues"]})
+        self.assertGreaterEqual({r["plugin"]: r for r in rep["plugins"]}["alpha"]["issues"], 2)
+        code, out = self.fx.run("report", "--no-record")
+        self.assertIn("alpha@synced: ", out)
+
+    def test_plain_files_still_load_and_raise_no_issue(self):
+        alpha = self.plugins()["alpha"]
+        self.assertEqual([h["event"] for h in alpha["hooks"]], ["SessionStart"])
+        self.assertEqual([m["name"] for m in alpha["mcp_servers"]], ["docs"])
+        self.assertEqual(alpha["issues"], [])
 
 
 if __name__ == "__main__":
