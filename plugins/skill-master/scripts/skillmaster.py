@@ -415,16 +415,31 @@ class LedgerLock:
 
 
 def _ensure_private_dir(d):
-    """Create the state dir owner-only (0700); an existing directory is left as it is."""
-    if not d.is_dir():
-        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Create the state dir owner-only (0700), and each missing folder above it the same way (mkdir with
+    parents=True gives those the umask default); an existing directory is left as it is."""
+    missing = []
+    while not d.is_dir() and d.parent != d:
+        missing.append(d)
+        d = d.parent
+    for m in reversed(missing):
+        try:
+            m.mkdir(mode=0o700)
+        except FileExistsError:
+            if not m.is_dir():
+                raise
+
+
+def _state_write_failed(ctx, e):
+    die("cannot write the state dir %s: %s" % (ctx.state_dir, e.strerror or e), code=1)
 
 
 def append_jsonl(path, records, locked=False):
     """Append records, one JSON object per line: UTF-8 and '\\n' only, also on Windows. A record never
     joins a cut-off or hand-edited last line. Existing lines are never rewritten. A new file is created
     owner-only (0600). Takes the ledger lock unless the caller already holds it (locked=True)."""
-    data = b"".join((json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8") for r in records)
+    # "replace": a lone surrogate (an undecodable byte in a file or folder name, or in argv) is written as '?'
+    data = b"".join((json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8", "replace")
+                    for r in records)
     if not data:
         return
     _ensure_private_dir(path.parent)
@@ -477,11 +492,16 @@ def read_jsonl(path, stats=None):
 
 def atomic_write(path, text, shared=False, newline="\n"):
     """Write `text` to `path` through a temp file and os.replace. Each '\n' in text is written as `newline`
-    on every OS (no platform translation): '\r\n' keeps the line endings of a file that already has them."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    on every OS (no platform translation): '\r\n' keeps the line endings of a file that already has them.
+    A state file (not `shared`) gets owner-only folders, and a lone surrogate in it (an undecodable byte in
+    a file name) is written as '?', as stdout prints it."""
+    if shared:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        _ensure_private_dir(path.parent)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=path.suffix)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline, errors="strict" if shared else "replace") as fh:
             fh.write(text)
         if shared and os.name == "posix":
             # mkstemp makes the file owner-only (0600), right for the state dir. A file others read too
@@ -2020,7 +2040,10 @@ def cmd_feedback(ctx, a):
             "known_skill": known,
         }
         rec["id"] = hashlib.sha1(json.dumps(rec, sort_keys=True).encode("utf-8")).hexdigest()[:10]
-        append_jsonl(ctx.feedback_file, [rec])
+        try:
+            append_jsonl(ctx.feedback_file, [rec])
+        except OSError as e:
+            _state_write_failed(ctx, e)
         warn = "" if known in (None, True) else " (warning: skill not found in inventory; logged as given)"
         if bundled:
             warn = " (bundled Claude Code skill)"
@@ -2347,20 +2370,24 @@ def collect_usage(ctx, days, record=True, info=None):
     ledger = _read_ledger(ctx.usage_file, stats, latest)
     new = _new_events(fresh, ledger)
     if record and new:
-        _ensure_private_dir(ctx.usage_file.parent)
-        lock = LedgerLock(ctx.usage_file)
-        if lock.acquire():
-            try:
-                stats = {}
-                ledger = _read_ledger(ctx.usage_file, stats, latest)
-                new = _new_events(fresh, ledger)
-                if new:
-                    append_jsonl(ctx.usage_file, new, locked=True)
-            finally:
-                lock.release()
-        else:
-            print("skillmaster: another run is recording usage (%s); not recording this time" % lock.path,
-                  file=sys.stderr)
+        try:
+            _ensure_private_dir(ctx.usage_file.parent)
+            lock = LedgerLock(ctx.usage_file)
+            if lock.acquire():
+                try:
+                    stats = {}
+                    ledger = _read_ledger(ctx.usage_file, stats, latest)
+                    new = _new_events(fresh, ledger)
+                    if new:
+                        append_jsonl(ctx.usage_file, new, locked=True)
+                finally:
+                    lock.release()
+            else:
+                print("skillmaster: another run is recording usage (%s); not recording this time" % lock.path,
+                      file=sys.stderr)
+                record = False
+        except OSError as e:  # report from what is known, as with --no-record
+            print("skillmaster: not recording: %s: %s" % (ctx.usage_file, e.strerror or e), file=sys.stderr)
             record = False
     info["recorded"] = record
     info["skipped_lines"] = stats.get("skipped", 0)
@@ -2900,7 +2927,10 @@ def cmd_report(ctx, a):
     }
     if a.save:
         snap = ctx.state_dir / "snapshots" / ("report-" + inv["generated"][:10] + ".json")
-        atomic_write(snap, json.dumps(clean_data(report), indent=2, ensure_ascii=False) + "\n")
+        try:
+            atomic_write(snap, json.dumps(clean_data(report), indent=2, ensure_ascii=False) + "\n")
+        except OSError as e:
+            _state_write_failed(ctx, e)
     if a.save or (info["recorded"] and added):
         warn_persistence(ctx)
     if a.plugin:
@@ -3036,7 +3066,10 @@ def cmd_inventory(ctx, a):
     inv = build_inventory(ctx)
     if a.save:
         data = clean_data(dict(strip_private(inv), notice=DATA_NOTICE))
-        atomic_write(ctx.state_dir / "inventory.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        try:
+            atomic_write(ctx.state_dir / "inventory.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        except OSError as e:
+            _state_write_failed(ctx, e)
     shown = inv
     if a.plugin:
         ps, st = _named(a.plugin, inv["plugins"], inv["standalone"])

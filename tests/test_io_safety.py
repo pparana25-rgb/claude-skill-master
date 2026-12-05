@@ -800,6 +800,88 @@ class ContainmentTests(unittest.TestCase):
         self.assertIn("outside-project: .claude/commands resolves to", project[0][0])
 
 
+class StateDirWriteTests(unittest.TestCase):
+    """Writes to the state dir: one that cannot be written stops a command that must save with one line
+    (usage and report go on without recording), every directory created for it is owner-only, and a
+    file name that is not valid UTF-8 is saved as it is printed."""
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.base = Path(self.fx.tmp.name)
+        ts = sm.iso(sm.now_utc() - sm.dt.timedelta(days=1))
+        self.fx.transcripts([{"type": "assistant", "timestamp": ts, "sessionId": "s1", "cwd": "/x/project", "message": {
+            "content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "alpha:review"}}]}}])
+
+    def run_with(self, state, *argv):
+        return run_main(["--claude-home", self.fx.home, "--project", self.fx.project, "--state-dir", state]
+                        + list(argv))
+
+    def test_commands_that_must_save_stop_with_one_line(self):
+        (self.base / "afile").write_text("x", encoding="utf-8")
+        state = self.base / "afile" / "state"
+        for argv in (("feedback", "add", "--skill", "none", "--verdict", "missing", "--note", "x"),
+                     ("inventory", "--save"), ("report", "--save", "--no-record")):
+            code, out, err = self.run_with(state, *argv)
+            self.assertEqual((code, "Traceback" in err), (1, False), (argv, err[-300:]))
+            self.assertIn("skillmaster: cannot write the state dir %s: " % state, err)
+
+    def test_usage_and_report_go_on_without_recording(self):
+        (self.base / "afile").write_text("x", encoding="utf-8")
+        state = self.base / "afile" / "state"
+        outs = {}
+        for argv in (("usage",), ("report",), ("usage", "--json"), ("report", "--json")):
+            code, outs[argv], err = self.run_with(state, *argv)
+            self.assertEqual((code, "Traceback" in err), (0, False), (argv, err[-300:]))
+            self.assertIn("skillmaster: not recording: %s: " % (state / "usage-events.jsonl"), err)
+        self.assertIn("alpha:review", outs[("usage",)])
+        self.assertIn("Usage evidence: 30-day window, 1 sessions", outs[("report",)])
+        st = json.loads(outs[("usage", "--json")])
+        self.assertEqual(([r["id"] for r in st["items"]], st["ledger"]["recorded"]), (["alpha:review"], False))
+        rep = json.loads(outs[("report", "--json")])
+        self.assertEqual({r["plugin"]: r["uses"] for r in rep["plugins"]}["alpha"], 1)
+        for argv in (("usage", "--no-record"), ("feedback", "list")):
+            self.assertEqual(self.run_with(state, *argv)[0], 0, argv)
+
+    @unittest.skipUnless(os.name == "posix", "file modes are POSIX")
+    def test_every_state_dir_level_a_save_creates_is_owner_only(self):
+        old = os.umask(0o022)
+        try:
+            for n, argv in enumerate((("inventory", "--save"), ("report", "--save", "--no-record"), ("usage",),
+                                      ("feedback", "add", "--skill", "none", "--verdict", "missing", "--note", "x"))):
+                with self.subTest(argv=argv):
+                    top = self.base / ("fresh%d" % n)
+                    state = top / "a" / "state"
+                    code, out, err = self.run_with(state, *argv)
+                    self.assertEqual(code, 0, err)
+                    dirs = [top, top / "a", state] + ([state / "snapshots"] if "report" in argv else [])
+                    self.assertEqual({str(d): stat.S_IMODE(d.stat().st_mode) for d in dirs},
+                                     {str(d): 0o700 for d in dirs})
+        finally:
+            os.umask(old)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs a file system that takes any bytes in a name")
+    def test_a_file_name_that_is_not_utf8_is_saved_as_printed(self):
+        bad = os.path.join(os.fsencode(str(self.fx.home)), b"skills", b"bad\xffname")
+        os.makedirs(bad)
+        with open(os.path.join(bad, b"SKILL.md"), "w", encoding="utf-8") as fh:
+            fh.write("---\ndescription: d\n---\nbody\n")
+        ws = self.base / "work\udcfedir"  # the project folder too: feedback records its name
+        os.makedirs(os.fsencode(str(ws)))
+        for argv in (("inventory", "--save"), ("report", "--save", "--no-record"),
+                     ("feedback", "add", "--skill", "none", "--verdict", "missing", "--note", "x\udcff")):
+            code, out, err = run_main(["--claude-home", self.fx.home, "--project", ws, "--state-dir", self.fx.state]
+                                      + list(argv))
+            self.assertEqual((code, "Traceback" in err), (0, False), (argv, err[-300:]))
+        saved = [self.fx.state / "inventory.json", self.fx.state / "feedback.jsonl"] + sorted(
+            (self.fx.state / "snapshots").glob("*.json"))
+        self.assertEqual(len(saved), 3)
+        for p in saved:
+            p.read_bytes().decode("utf-8")  # strict: the saved file is valid UTF-8
+        self.assertIn("bad?name", (self.fx.state / "inventory.json").read_text(encoding="utf-8"))
+        self.assertEqual(sm.read_jsonl(self.fx.state / "feedback.jsonl")[0]["note"], "x?")
+
+
 def nested(depth):
     """JSON text of `depth` nested arrays."""
     return "[" * depth + "]" * depth
