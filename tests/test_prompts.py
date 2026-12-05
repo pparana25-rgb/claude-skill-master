@@ -628,5 +628,42 @@ class StateAndOutputTests(unittest.TestCase):
             self.assertIn(needle, author)
 
 
+# --------------------------------------------------------------------------- docs
+
+class DocsTests(unittest.TestCase):
+    def test_readme_install_routes(self):
+        text = norm(read(README))
+        self.assertNotIn("plugin twice", text)
+        self.assertRegex(text, r"(?i)reports the claude\.ai copy \(`skill-master@synced`\) as not loaded")
+        self.assertIn("gh auth login", text)
+        self.assertIn("known_hosts", text)
+
+    def test_readme_requirements(self):
+        self.assertIn("Python 3.8+; on Windows the launcher finds python or py -3", read(README))
+
+    def test_readme_routing_line(self):
+        text = read(README)
+        self.assertNotIn("Before multi-step work or dispatching agents, ask the skill-master agent", text)
+        quote = re.search(r"(?m)^> (.*)$", text).group(1)
+        self.assertIn("skill-master:find-skill", quote)
+        self.assertIn("route: <task>", quote)
+        self.assertRegex(quote, r"(?i)subagents use skill-master:find-skill, never the agent")
+        self.assertRegex(norm(text), r"(?i)wait for (?:its|the) answer")
+
+    def test_readme_and_registry_say_commit_and_push(self):
+        for path in (README, REGISTRY_README):
+            with self.subTest(file=path.name):
+                self.assertRegex(norm(read(path)), r"(?i)survive only if (?:you commit and push them|they are committed and pushed)")
+        self.assertNotIn("Anything written outside an attached checkout of this repo is lost.", read(README))
+        self.assertRegex(norm(read(README)), r"(?i)never commits or pushes")
+
+    def test_claude_md_keeps_every_piece_in_sync(self):
+        text = read(CLAUDE_MD)
+        self.assertNotIn("both skills", text)
+        for name in ("find-skill", "skill-feedback", "audit", "skillmaster.sh", "tests/test_prompts.py"):
+            self.assertIn(name, text)
+        self.assertIn("python3 -m unittest discover -s tests -v", text)
+
+
 if __name__ == "__main__":
     unittest.main()
