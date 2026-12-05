@@ -597,5 +597,73 @@ class OverlapClusterTests(Home):
         self.assertIn("13 members: related more than duplicates; raise --threshold to see the closest", out)
 
 
+class OutputSizeTests(Home):
+    """An agent's Bash tool shows about 30,000 characters of output inline and only a 2,000-character
+    preview past that. inventory and report take --plugin to print less, and an output past the limit
+    starts by saying so and how to narrow it (JSON: an "output_note" key first)."""
+
+    def setUp(self):
+        super().setUp()
+        for n in range(150):
+            self.synced("plug%03d" % n, skills=("alpha", "beta", "gamma"))
+
+    def test_inventory_and_report_take_a_plugin_filter(self):
+        code, out, err = self.cli("inventory", "--items", "--plugin", "plug007", "--plugin", "plug042@synced")
+        self.assertEqual(code, 0, err)
+        rows = [line.split()[0] for line in out.splitlines() if line.startswith("plug0")]
+        self.assertEqual(rows, ["plug007", "plug042"] + ["plug%s:%s" % (n, s) for n in ("007", "042")
+                                                          for s in ("alpha", "beta", "gamma")])
+        self.assertIn("showing 2 of 150 plugins", out)
+        data = json.loads(self.cli("inventory", "--json", "--plugin", "plug007")[1])
+        self.assertEqual(([p["name"] for p in data["plugins"]], len(data["items"]), data["plugin_filter"]),
+                         (["plug007"], 3, ["plug007"]))
+        report = json.loads(self.cli("report", "--json", "--no-record", "--plugin", "plug007")[1])
+        self.assertEqual([r["plugin"] for r in report["plugins"]], ["plug007"])
+        self.assertEqual(report["totals"]["plugins"], 150, "totals still describe the whole install")
+        code, out, err = self.cli("report", "--no-record", "--plugin", "plug007")
+        self.assertEqual([line.split()[1] for line in out.splitlines() if line.startswith("| plug0")], ["plug007"])
+
+    def test_standalone_skills_are_selected_by_origin(self):
+        w(self.home / "skills" / "mine" / "SKILL.md", skill("Does my own thing"))
+        data = json.loads(self.cli("inventory", "--json", "--plugin", "user")[1])
+        self.assertEqual(([p["name"] for p in data["plugins"]], [i["id"] for i in data["items"]]), ([], ["mine"]))
+        report = json.loads(self.cli("report", "--json", "--no-record", "--plugin", "user")[1])
+        self.assertEqual(([r["plugin"] for r in report["plugins"]], [x["id"] for x in report["standalone"]]),
+                         ([], ["mine"]))
+
+    def test_a_filter_that_matches_nothing(self):
+        code, out, err = self.cli("inventory", "--plugin", "nosuch")
+        self.assertEqual(code, 2)
+        self.assertIn("--plugin matched nothing", err)
+        code, out, err = self.cli("inventory", "--plugin", "nosuch", "--plugin", "plug001")
+        self.assertEqual(code, 0, err)
+        self.assertIn("--plugin nosuch matched nothing", err)
+
+    def test_a_big_output_starts_with_a_size_note(self):
+        code, out, err = self.cli("inventory", "--items")
+        self.assertEqual(code, 0, err)
+        self.assertGreater(len(out), 30000)
+        self.assertRegex(out.splitlines()[0], r"^# [0-9,]+ characters: more than the ~30,000 .* --plugin")
+        report = self.cli("report", "--json", "--no-record")[1]
+        self.assertGreater(len(report), 30000)
+        self.assertEqual(next(iter(json.loads(report))), "output_note")
+        self.assertIn("--plugin", report[:2000], "the advice is inside the 2,000-character preview")
+        overlaps = self.cli("overlaps", "--json")[1]
+        self.assertGreater(len(overlaps), 30000)
+        self.assertEqual(next(iter(json.loads(overlaps))), "output_note")
+        self.assertIn("--threshold", json.loads(overlaps)["output_note"])
+        small = self.cli("inventory", "--items", "--plugin", "plug001")[1]
+        self.assertNotIn("characters: more than", small)
+        self.assertNotIn("output_note", self.cli("inventory", "--json", "--plugin", "plug001")[1])
+
+    def test_save_still_writes_everything(self):
+        self.cli("report", "--no-record", "--save", "--plugin", "plug007")
+        self.cli("inventory", "--save", "--plugin", "plug007")
+        snap = next((self.state / "snapshots").glob("report-*.json"))
+        self.assertEqual(len(json.loads(snap.read_text(encoding="utf-8"))["plugins"]), 150)
+        inv = json.loads((self.state / "inventory.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(inv["plugins"]), 150)
+
+
 if __name__ == "__main__":
     unittest.main()
