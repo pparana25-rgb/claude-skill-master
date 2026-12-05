@@ -552,5 +552,91 @@ class DescriptionCapTests(Home):
         self.assertEqual(self.cut("hidden"), [])
 
 
+class ListingBudgetTests(Home):
+    """The skill listing budget is SLASH_COMMAND_TOOL_CHAR_BUDGET when set, else the context window x 4
+    characters x skillListingBudgetFraction (a number > 0 and <= 1 in any settings file, default 0.01):
+    8,000 characters at a 200K context (skills.md; env-vars.md; settings-reference.md). Each entry is
+    '- <name>: <text>', one per line; agents and skills Claude cannot invoke have none."""
+
+    def setUp(self):
+        super().setUp()
+        self.marketplace("tool@mkt", skills=("alpha", "beta"))
+        self.settings("user", {"enabledPlugins": {"tool@mkt": True}})
+        w(self.home / "skills" / "hidden" / "SKILL.md", skill("Hidden", extra="disable-model-invocation: true\n"))
+        w(self.home / "agents" / "helper.md", skill("An agent"))
+        self.text = "- tool:alpha: Does one thing: alpha\n- tool:beta: Does one thing: beta"
+
+    def test_the_default_budget(self):
+        inv = self.inv()
+        b = inv["listing_budget"]
+        self.assertEqual((b["entries"], b["listing_chars"]), (2, len(self.text)))
+        self.assertEqual((b["context_window"], b["fraction"], b["budget_chars"]), (200000, 0.01, 8000))
+        self.assertFalse(b["over_budget"])
+        items = {i["id"]: i for i in inv["items"]}
+        self.assertEqual(b["listing_tokens"], items["tool:alpha"]["listing_tokens"] + items["tool:beta"]["listing_tokens"])
+        self.assertEqual(b["budget_tokens"], round(8000 * b["listing_tokens"] / b["listing_chars"]))
+        self.assertEqual(inv["plugins"][0]["skill_listing_tokens"], b["listing_tokens"])
+
+    def test_the_fraction_and_the_variable(self):
+        self.settings("project", {"skillListingBudgetFraction": 0.00001})
+        b = self.inv()["listing_budget"]
+        self.assertEqual((b["fraction"], b["budget_chars"], b["over_budget"]), (0.00001, 8, True))
+        self.assertIn("skillListingBudgetFraction", b["budget_source"])
+        for bad in (0, 1.5, True, "0.5"):
+            with self.subTest(value=bad):
+                self.settings("local", {"skillListingBudgetFraction": bad})
+                self.assertEqual(self.inv()["listing_budget"]["fraction"], 0.00001, "an invalid value is skipped")
+        with mock.patch.dict(os.environ, {"SLASH_COMMAND_TOOL_CHAR_BUDGET": "100000"}):
+            b = self.inv()["listing_budget"]
+        self.assertEqual((b["budget_chars"], b["over_budget"]), (100000, False))
+        self.assertIn("SLASH_COMMAND_TOOL_CHAR_BUDGET", b["budget_source"])
+
+    def test_disabled_plugins_are_not_in_the_listing(self):
+        self.settings("user", {})
+        b = self.inv()["listing_budget"]
+        self.assertEqual((b["entries"], b["listing_chars"], b["listing_tokens"]), (0, 0, 0))
+
+    def test_report_takes_the_context_window(self):
+        code, out, err = self.cli("report", "--json", "--no-record", "--context-window", "1000000")
+        self.assertEqual(code, 0, err)
+        b = json.loads(out)["listing_budget"]
+        self.assertEqual((b["context_window"], b["budget_chars"]), (1000000, 40000))
+        code, out, err = self.cli("report", "--no-record", "--context-window", "1000000")
+        self.assertIn("listing budget", out)
+        self.assertIn("40,000 chars", out)
+        for bad in ("0", "-5", "lots"):
+            with self.subTest(value=bad):
+                code, out, err = self.cli("report", "--no-record", "--context-window", bad)
+                self.assertEqual(code, 2)
+                self.assertIn("--context-window", err)
+
+    def test_inventory_shows_the_budget(self):
+        code, out, err = self.cli("inventory", "--json")
+        self.assertEqual(json.loads(out)["listing_budget"]["budget_chars"], 8000)
+        code, out, err = self.cli("inventory")
+        self.assertIn("listing budget", out)
+
+
+class ReportPluginFieldTests(Home):
+    """report gives each plugin row the data the audit needs: whether it is on and why, whether the
+    organization requires it, and its directory, which is what ${CLAUDE_PLUGIN_ROOT} means in its hooks."""
+
+    def test_rows_carry_state_requirement_and_path(self):
+        root = self.marketplace("tool@mkt")
+        self.settings("user", {"enabledPlugins": {"tool@mkt": True}})
+        req = self.synced("org", meta={"installation_preference": "required"})
+        code, out, err = self.cli("report", "--json", "--no-record")
+        rows = {r["key"]: r for r in json.loads(out)["plugins"]}
+        self.assertEqual((rows["tool@mkt"]["path"], rows["tool@mkt"]["scope"]), (str(root), "user"))
+        self.assertEqual(rows["tool@mkt"]["enabled_reason"], "enabledPlugins true in user settings")
+        self.assertFalse(rows["tool@mkt"]["required"])
+        self.assertEqual((rows["org@synced"]["path"], rows["org@synced"]["required"]), (str(req), True))
+        self.assertGreater(rows["tool@mkt"]["skill_listing_tokens"], 0)
+        code, out, err = self.cli("report", "--no-record")
+        self.assertIn("| org | req |", out)
+        self.assertIn("org@synced: on, required by your organization on claude.ai | %s" % req, out)
+        self.assertIn("tool@mkt: on, enabledPlugins true in user settings | %s" % root, out)
+
+
 if __name__ == "__main__":
     unittest.main()
