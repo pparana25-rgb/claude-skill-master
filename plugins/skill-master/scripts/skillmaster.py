@@ -548,6 +548,13 @@ class Settings:
         return None
 
     @property
+    def desc_cap(self):
+        """skillListingMaxDescChars, a positive integer that any settings file can set, else 1536: where Claude
+        Code cuts each skill listing entry's text (code.claude.com/docs/en/settings-reference.md)."""
+        v = self.value("skillListingMaxDescChars", lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0)
+        return LISTING_DESC_CAP if v is None else v
+
+    @property
     def managed_keys(self):
         out = set()
         for scope, d in self.layers:
@@ -635,8 +642,6 @@ def _issues(path, body, desc, plugin_root):
     issues = []
     if not desc:
         issues.append("no-description")
-    elif len(desc) > LISTING_DESC_CAP:
-        issues.append("description-cut: %d chars > %d" % (len(desc), LISTING_DESC_CAP))
     legacy = sorted(set(LEGACY_MODEL_RE.findall(body)))
     if legacy:
         issues.append("legacy-model-ids: " + ", ".join(legacy[:4]))
@@ -656,7 +661,7 @@ def _issues(path, body, desc, plugin_root):
 
 
 def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub=(), plugin_root=None,
-              name=None, text=None, description=None):
+              name=None, text=None, description=None, desc_cap=LISTING_DESC_CAP):
     """One skill, command or agent. `name`, `text` and `description` come from a plugin.json commands map:
     the map key names the command, `content` is its text when it has no file, and `description` is shown."""
     inline = text is not None
@@ -687,7 +692,18 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
         size, mtime = len(text), None
     if inline:
         size = len(text.encode("utf-8"))
-    listing_chars = len(sid) + min(len(desc) + len(when), LISTING_DESC_CAP)
+    if kind == "agent":  # listed for the Agent tool, not in the skill listing: checked as before
+        text_chars, cap = len(desc), LISTING_DESC_CAP
+        listing_chars, cut = len(sid) + min(len(desc) + len(when), cap), text_chars > cap
+    else:
+        # A skill listing entry is "- <id>: <description> - <when_to_use>", its text cut at
+        # skillListingMaxDescChars; a skill Claude cannot invoke has no entry (code.claude.com/docs/en/skills.md).
+        text_chars, cap = len(desc) + (3 + len(when) if when else 0), desc_cap
+        listing_chars, cut = len(sid) + min(text_chars, cap), model_invocable and text_chars > cap
+    issues = _issues(path, body, desc, plugin_root)
+    if cut and desc:
+        issues.insert(0, "description-cut: %d chars > %d%s" % (
+            text_chars, cap, " (description + when_to_use)" if (when and kind != "agent") else ""))
     item = {
         "id": sid,
         "aliases": aliases,
@@ -705,7 +721,7 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
         "listing_tokens": (int(round(listing_chars / 2.95)) + 3) if (model_invocable or kind == "agent") else 0,
         "mtime": mtime,
         "headings": [one_line(h, 80) for h in re.findall(r"^#{1,3}[ \t]+(.+?)[ \t]*#*[ \t]*$", body, re.M)[:15]],
-        "issues": _issues(path, body, desc, plugin_root),
+        "issues": issues,
         "_body": body[:2500],
     }
     if kind == "agent":
@@ -811,7 +827,7 @@ def _plugin_mcp(root, pj, issues=None):
     return list(servers.values())
 
 
-def load_plugin(root, origin, extra):
+def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
     """One plugin's metadata and items. Whether it is enabled is set afterwards, with _set_state."""
     pj = load_json(root / ".claude-plugin" / "plugin.json")
     pj = pj if isinstance(pj, dict) else {}
@@ -836,7 +852,8 @@ def load_plugin(root, origin, extra):
                 sub = f.parent.relative_to(base).parts
             except ValueError:
                 sub = ()
-        items.append(make_item(f, kind, ns=name, plugin=name, origin=origin, enabled=enabled, sub=sub, plugin_root=root))
+        items.append(make_item(f, kind, ns=name, plugin=name, origin=origin, enabled=enabled, sub=sub, plugin_root=root,
+                               desc_cap=desc_cap))
 
     for p in _component_paths(root, pj.get("skills"), "skills"):
         for f in _skill_files(p):
@@ -855,11 +872,11 @@ def load_plugin(root, origin, extra):
             f = _resolve_rel(root, spec["source"])
             if f.is_file() and not _outside(f, root, issues, "plugin"):
                 items.append(make_item(f, "command", ns=name, plugin=name, origin=origin, enabled=enabled,
-                                       plugin_root=root, name=str(cname), description=desc))
+                                       plugin_root=root, name=str(cname), description=desc, desc_cap=desc_cap))
         elif isinstance(spec.get("content"), str) and "source" not in spec:
             items.append(make_item(root / ".claude-plugin" / "plugin.json", "command", ns=name, plugin=name,
                                    origin=origin, enabled=enabled, plugin_root=root, name=str(cname),
-                                   text=spec["content"], description=desc))
+                                   text=spec["content"], description=desc, desc_cap=desc_cap))
     # a listed agent must be an .md file (directories are not accepted) and loads without subfolder names
     # (code.claude.com/docs/en/plugins/components.md#organize-agents-in-subfolders)
     agents = pj.get("agents")
@@ -1012,7 +1029,7 @@ def discover_plugins(ctx, settings):
                         "updated_at": m.get("updatedAt"),
                         "marketplace": meta.get("marketplace_name") or m.get("marketplaceName"),
                         "catalog_description": m.get("description"),
-                    })
+                    }, settings.desc_cap)
                     # A plugin the organization marks as required on claude.ai loads even when settings turn
                     # it off (code.claude.com/docs/en/plugins/loading.md#control-which-synced-plugins-load).
                     required = "required" in (meta.get("installation_preference"), m.get("installationPreference"))
@@ -1047,7 +1064,7 @@ def discover_plugins(ctx, settings):
             "scope": rec.get("scope"),
             "project_path": rec.get("projectPath"),
             "marketplace": origin,
-        })
+        }, settings.desc_cap)
         installed_for = None if covering else ", ".join(sorted({str(e.get("projectPath")) for e in recs if e.get("projectPath")}))
         _set_state(p, *_marketplace_state(settings, key, bool(covering), key in in_place, installed_for))
         p["_rank"] = 1
@@ -1061,7 +1078,7 @@ def discover_plugins(ctx, settings):
             if vers:
                 v = max(vers, key=lambda x: x.stat().st_mtime)
                 p = load_plugin(v, pdir.parent.name, {"key": pdir.name + "@" + pdir.parent.name,
-                                                      "marketplace": pdir.parent.name})
+                                                      "marketplace": pdir.parent.name}, settings.desc_cap)
                 _set_state(p, *_marketplace_state(settings, p["key"], True, False, None))
                 p["_rank"] = 1
                 plugins.append(p)
@@ -1069,7 +1086,7 @@ def discover_plugins(ctx, settings):
     if skills_root.is_dir():
         for d in sorted(skills_root.iterdir()):
             if d.is_dir() and d.name != "synced" and (d / ".claude-plugin" / "plugin.json").is_file():
-                p = load_plugin(d, "skills-dir", {})
+                p = load_plugin(d, "skills-dir", {}, settings.desc_cap)
                 _set_state(p, *_settings_state(settings, p, *_manifest_default(p)))
                 p["_rank"] = 2
                 plugins.append(p)
@@ -1102,7 +1119,7 @@ def _resolve_name_conflicts(plugins, settings):
                 p["shadowed_by"] = winner["key"]
 
 
-def standalone_items(ctx, issues=None, sync_skills=True):
+def standalone_items(ctx, issues=None, sync_skills=True, desc_cap=LISTING_DESC_CAP):
     issues = [] if issues is None else issues
     items = []
     synced = ctx.claude_home / "skills" / "synced"
@@ -1119,7 +1136,8 @@ def standalone_items(ctx, issues=None, sync_skills=True):
                 if d.is_dir() and (d / "SKILL.md").is_file():
                     m = meta.get(d.name, {})
                     ns = "anthropic-skills" if str(m.get("source") or "anthropic").startswith("anthropic") else None
-                    it = make_item(d / "SKILL.md", "skill", ns=ns, origin="claude.ai", enabled=sync_skills)
+                    it = make_item(d / "SKILL.md", "skill", ns=ns, origin="claude.ai", enabled=sync_skills,
+                                   desc_cap=desc_cap)
                     it["updated_at"] = m.get("updatedAt")
                     items.append(it)
     roots = [("user", ctx.claude_home)]
@@ -1135,17 +1153,18 @@ def standalone_items(ctx, issues=None, sync_skills=True):
             for d in sorted(sk.iterdir()):
                 if d.is_dir() and d.name != "synced" and (d / "SKILL.md").is_file() \
                         and not (d / ".claude-plugin" / "plugin.json").is_file() and not foreign(d / "SKILL.md"):
-                    items.append(make_item(d / "SKILL.md", "skill", origin=origin))
+                    items.append(make_item(d / "SKILL.md", "skill", origin=origin, desc_cap=desc_cap))
         ag = base / "agents"
         if ag.is_dir():
             for f in sorted(ag.glob("*.md")):
                 if not foreign(f):
-                    items.append(make_item(f, "agent", origin=origin))
+                    items.append(make_item(f, "agent", origin=origin, desc_cap=desc_cap))
         cm = base / "commands"
         if cm.is_dir():
             for f in sorted(cm.rglob("*.md")):
                 if not foreign(f):
-                    items.append(make_item(f, "command", origin=origin, sub=f.parent.relative_to(cm).parts))
+                    items.append(make_item(f, "command", origin=origin, sub=f.parent.relative_to(cm).parts,
+                                           desc_cap=desc_cap))
     return items
 
 
@@ -1154,7 +1173,7 @@ def build_inventory(ctx):
     plugins = discover_plugins(ctx, settings)
     project_issues = []
     sync_skills = not settings.sync_off("syncClaudeAiSkills")
-    standalone = standalone_items(ctx, project_issues, sync_skills=sync_skills)
+    standalone = standalone_items(ctx, project_issues, sync_skills=sync_skills, desc_cap=settings.desc_cap)
     items = [i for p in plugins for i in p["items"]] + standalone
     return {
         "generated": iso(now_utc()),

@@ -516,5 +516,41 @@ class LinkIssueTests(Home):
         self.assertEqual(missing, ["missing-files: after-fence.md, missing-real.md, scripts/missing.py"])
 
 
+class DescriptionCapTests(Home):
+    """Claude Code cuts each skill listing entry's text, the description plus ' - ' and when_to_use, at
+    skillListingMaxDescChars, a positive integer that any settings file can set, default 1536 (skills.md,
+    'the combined description and when_to_use text is truncated'; settings-reference.md). A skill with
+    disable-model-invocation: true has no description in context (skills.md), so nothing is cut."""
+
+    def write(self, name, desc, when=None, extra=""):
+        w(self.home / "skills" / name / "SKILL.md", "---\ndescription: %s\n%s%s---\nBody\n" % (
+            desc, ("when_to_use: %s\n" % when) if when else "", extra))
+
+    def cut(self, sid):
+        return [i for i in self.items()[sid]["issues"] if i.startswith("description-cut")]
+
+    def test_when_to_use_counts_toward_the_cap(self):
+        self.write("long", "d" * 1000, "w" * 700)
+        self.write("short", "d" * 1000)
+        self.assertEqual(self.cut("long"), ["description-cut: 1703 chars > 1536 (description + when_to_use)"])
+        self.assertEqual(self.cut("short"), [])
+
+    def test_the_cap_comes_from_settings(self):
+        self.write("mid", "d" * 300)
+        before = self.items()["mid"]["listing_tokens"]
+        self.assertEqual(self.cut("mid"), [])
+        self.settings("project", {"skillListingMaxDescChars": 200})
+        self.assertEqual(self.cut("mid"), ["description-cut: 300 chars > 200"])
+        self.assertLess(self.items()["mid"]["listing_tokens"], before)
+        for bad in (0, -5, True, "100", 1.5):
+            with self.subTest(value=bad):
+                self.settings("local", {"skillListingMaxDescChars": bad})
+                self.assertEqual(self.cut("mid"), ["description-cut: 300 chars > 200"], "an invalid value is skipped")
+
+    def test_a_skill_without_a_listing_entry_is_not_cut(self):
+        self.write("hidden", "d" * 2000, extra="disable-model-invocation: true\n")
+        self.assertEqual(self.cut("hidden"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
