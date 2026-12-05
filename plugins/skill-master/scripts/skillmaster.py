@@ -1104,7 +1104,20 @@ def cmd_feedback(ctx, a):
 
 # --------------------------------------------------------------------------- usage
 
-_CMD_RE = re.compile(r"<command-name>\s*/?([^<\s]+)\s*</command-name>")
+# A typed slash command. Claude Code's own scan requires the slash too: a skill the harness loads
+# is written as <command-name>name</command-name> on an isMeta message.
+_CMD_RE = re.compile(r"<command-name>\s*/([^<\s]+)\s*</command-name>")
+# Record types Claude Code 2.1 writes to transcripts. Any other type on a line that carries a tool
+# call or command is reported in parse health, so a format change shows up instead of zeroing usage.
+KNOWN_RECORD_TYPES = frozenset(
+    """user assistant system attachment progress summary queue-operation file-history-snapshot
+    file-history-delta last-prompt continued-in resume-head-vouch content-replacement data-flow-records
+    data-flow-incomplete derived-from api-request api-request-shape api-request-blob api-request-resumed
+    fork-context-ref frame-link custom-title ended-by-model ai-title tag relocated agent-name agent-color
+    agent-setting pr-link artifact-comment-monitor artifact-autoreact-ledger bridge-session
+    history-suppression attribution-snapshot mode permission-mode isolation-latch session-owner dev-mods
+    memory-mode atis-latch denial-counts tools-used worktree-state cost-state observer-ref""".split()
+)
 
 
 def transcript_files(ctx, since_epoch=None):
@@ -1115,7 +1128,9 @@ def transcript_files(ctx, since_epoch=None):
     for f in root.rglob("*.jsonl"):
         try:
             rel = f.relative_to(root).parts
-            if not (len(rel) == 2 or (len(rel) >= 4 and rel[-2] == "subagents")):
+            # <project>/<session>.jsonl, and anything under <project>/<session>/subagents/: Task agents
+            # and Workflow-tool agents (subagents/workflows/<wf>/agent-*.jsonl), except Workflow journals.
+            if not (len(rel) == 2 or (len(rel) >= 4 and rel[2] == "subagents" and rel[-1] != "journal.jsonl")):
                 continue
             if since_epoch and f.stat().st_mtime < since_epoch:
                 continue
@@ -1125,22 +1140,39 @@ def transcript_files(ctx, since_epoch=None):
     return sorted(out)
 
 
-def iter_transcript_events(files):
+HEALTH_COUNTS = ("files", "unreadable_files", "lines", "bad_lines", "tool_calls", "events", "unrecognised_skill_calls")
+
+
+def iter_transcript_events(files, health=None):
+    """Yield usage events from transcripts. health (a dict) receives the counts in HEALTH_COUNTS and
+    unknown_record_types, which show whether the transcript format still parses."""
+    h = {} if health is None else health
+    for k in HEALTH_COUNTS:
+        h.setdefault(k, 0)
+    unknown = h.setdefault("unknown_record_types", Counter())
     for f in files:
         try:
             fh = open(f, encoding="utf-8", errors="replace")
         except OSError:
+            h["unreadable_files"] += 1
             continue
+        h["files"] += 1
         with fh:
             for line in fh:
+                h["lines"] += 1
                 if '"tool_use"' not in line and "command-name" not in line:
                     continue
                 try:
                     ev = json.loads(line)
                 except ValueError:
+                    h["bad_lines"] += 1
                     continue
                 if not isinstance(ev, dict):
+                    h["bad_lines"] += 1
                     continue
+                rtype = ev.get("type")
+                if not isinstance(rtype, str) or rtype not in KNOWN_RECORD_TYPES:
+                    unknown[str(rtype)] += 1
                 base = {
                     "ts": ev.get("timestamp"),
                     "session": ev.get("sessionId") or f.stem,
@@ -1153,18 +1185,27 @@ def iter_transcript_events(files):
                     for b in content:
                         if not isinstance(b, dict) or b.get("type") != "tool_use":
                             continue
+                        h["tool_calls"] += 1
                         name = str(b.get("name") or "")
                         inp = b.get("input") if isinstance(b.get("input"), dict) else {}
                         if name == "Skill":
                             sk = inp.get("skill") or inp.get("command") or inp.get("name")
                             if isinstance(sk, str) and sk.strip():
+                                h["events"] += 1
                                 yield dict(base, kind="skill", name=sk.strip().lstrip("/"), source="model")
+                            else:
+                                h["unrecognised_skill_calls"] += 1
                         elif name in ("Agent", "Task"):
                             st = inp.get("subagent_type") or "general-purpose"
+                            h["events"] += 1
                             yield dict(base, kind="agent", name=str(st), source="model")
                         elif name.startswith("mcp__"):
+                            h["events"] += 1
                             yield dict(base, kind="mcp", name=name, source="model")
-                elif ev.get("type") == "user":
+                elif ev.get("type") == "user" and not (ev.get("isMeta") or ev.get("isCompactSummary")
+                                                       or ev.get("isSidechain")):
+                    # Only what the user typed: harness-loaded skills (isMeta), compaction summaries that
+                    # quote earlier commands, and subagent prompts are not slash commands.
                     texts = []
                     if isinstance(content, str):
                         texts.append(content)
@@ -1176,7 +1217,36 @@ def iter_transcript_events(files):
                         for m in _CMD_RE.finditer(t):
                             if m.group(1) not in seen:
                                 seen.add(m.group(1))
+                                h["events"] += 1
                                 yield dict(base, kind="skill", name=m.group(1), source="user")
+
+
+def parse_health(h):
+    """Summary of iter_transcript_events' counts, with warnings when the format looks changed."""
+    out = {k: h.get(k, 0) for k in HEALTH_COUNTS}
+    unknown = Counter(h.get("unknown_record_types") or {})
+    out["unknown_record_types"] = dict(unknown.most_common(10))
+    warnings = []
+    if out["lines"] >= 100 and not out["tool_calls"]:
+        warnings.append("%d transcript lines but no tool calls recognised: the transcript format may have "
+                        "changed, so the usage numbers are unreliable" % out["lines"])
+    if unknown:
+        warnings.append("unknown transcript record types on lines with tool calls or commands (%s): "
+                        "the transcript format may have changed" % ", ".join("%s x%d" % kv for kv in unknown.most_common(5)))
+    if out["unrecognised_skill_calls"]:
+        warnings.append("%d Skill call(s) without a recognisable skill name: the Skill tool's input may have "
+                        "changed" % out["unrecognised_skill_calls"])
+    out["warnings"] = warnings
+    return out
+
+
+def print_parse_health(ph):
+    print("Transcripts: %d file(s), %d line(s), %d tool call(s) -> %d usage event(s); %d unparseable line(s) "
+          "skipped; unknown record types: %s" % (
+              ph["files"], ph["lines"], ph["tool_calls"], ph["events"], ph["bad_lines"],
+              ", ".join("%s x%d" % kv for kv in ph["unknown_record_types"].items()) or "none"))
+    for w in ph["warnings"]:
+        print("WARNING: " + w)
 
 
 def _event_key(e):
@@ -1211,10 +1281,13 @@ def collect_usage(ctx, days, record=True, info=None):
 
     Before appending, the ledger is read again under the ledger lock and the events are deduplicated
     against it, so two runs at once cannot both append the same events. If the lock cannot be had,
-    this run reports without recording. info (a dict) receives "recorded" and "skipped_lines"."""
+    this run reports without recording. info (a dict) receives "recorded", "skipped_lines" and
+    "parse_health"."""
     info = {} if info is None else info
     since = (now_utc() - dt.timedelta(days=days + 1)).timestamp()
-    fresh = list(iter_transcript_events(transcript_files(ctx, since)))
+    health = {}
+    fresh = list(iter_transcript_events(transcript_files(ctx, since), health))
+    info["parse_health"] = parse_health(health)
     stats = {}
     ledger = _dedupe_events(read_jsonl(ctx.usage_file, stats))
     new = _new_events(fresh, ledger)
@@ -1329,12 +1402,14 @@ def cmd_usage(ctx, a):
     st = usage_stats(events, inv, a.days)
     st["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added,
                     "recorded": info["recorded"], "skipped_lines": info["skipped_lines"]}
+    st["parse_health"] = info["parse_health"]
     if a.json:
         print(json.dumps(st, indent=2, ensure_ascii=False))
         return 0
     print("Usage, last %d days: %d sessions. Evidence spans %s .. %s. Ledger: %d events (+%d now) at %s" % (
         a.days, st["window_sessions"], (st["evidence_from"] or "-")[:10], (st["evidence_to"] or "-")[:10],
         len(events), added, ctx.usage_file))
+    print_parse_health(st["parse_health"])
     if info["skipped_lines"]:
         print("NOTE: %d unreadable ledger line(s) skipped (cut-off write or hand edit)." % info["skipped_lines"])
     if st["evidence_from"]:
@@ -1457,6 +1532,7 @@ def cmd_report(ctx, a):
     us = usage_stats(events, inv, a.days)
     us["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added,
                     "recorded": info["recorded"], "skipped_lines": info["skipped_lines"]}
+    us["parse_health"] = info["parse_health"]
     fb = feedback_by_skill(ctx)
     item_plugin = {i["id"]: (i.get("plugin") or i["origin"]) for i in inv["items"]}
     fb_plugin = defaultdict(Counter)
@@ -1508,7 +1584,7 @@ def cmd_report(ctx, a):
         "state_dir": str(ctx.state_dir),
         "totals": totals,
         "usage": {k: us[k] for k in ("window_days", "window_sessions", "evidence_from", "evidence_to",
-                                     "unused_enabled_plugins", "unresolved", "ledger")},
+                                     "unused_enabled_plugins", "unresolved", "ledger", "parse_health")},
         "top_items": us["items"][:25],
         "plugins": rows,
         "hooks": {p["name"]: p["hooks"] for p in inv["plugins"] if p["hooks"]},
@@ -1530,6 +1606,8 @@ def cmd_report(ctx, a):
         t["plugins"], t["enabled_plugins"], t["skills"], t["commands"], t["agents"], format(t["listing_tokens_enabled"], ",")))
     print("Usage evidence: %d-day window, %d sessions, history %s .. %s | state: %s" % (
         a.days, us["window_sessions"], (us["evidence_from"] or "-")[:10], (us["evidence_to"] or "-")[:10], ctx.state_dir))
+    for w in us["parse_health"]["warnings"]:
+        print("WARNING: " + w)
     print()
     print("| plugin | on | skills | cmds | agents | hooks | mcp | listing tok | uses | last used | fb -/+ | overlaps | issues | version | updated |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")

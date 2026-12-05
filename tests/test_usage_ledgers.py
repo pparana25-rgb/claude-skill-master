@@ -355,5 +355,99 @@ class LedgerConcurrencyTests(unittest.TestCase):
         self.assertFalse((self.h.state / "usage-events.jsonl.lock").exists())
 
 
+# --------------------------------------------------------------------------- transcript parsing
+
+class TranscriptParsingTests(unittest.TestCase):
+    """correctness:4 and platform-facts:3 (Workflow-tool agents), correctness:14 and platform-facts:12
+    (harness-loaded skills), platform-facts:13 (parse health)."""
+
+    def setUp(self):
+        self.h = Home()
+        self.h.plugin("alpha", skills=("tdd",), commands=("run",))
+        self.h.plugin("delta", skills=("scrape",), mcp=("web",))
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def test_workflow_agent_transcripts_are_read_and_journals_skipped(self):
+        sess = "11111111-2222-3333-4444-555555555555"
+        sub = "-x-project/%s/subagents/" % sess
+        self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(1), session=sess)],
+                          rel="-x-project/%s.jsonl" % sess)
+        self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(1, minutes=1), session=sess, isSidechain=True)],
+                          rel=sub + "agent-a1.jsonl")
+        self.h.transcript([
+            tool_use("Skill", {"skill": "alpha:tdd"}, ago(1, minutes=2), session=sess, isSidechain=True),
+            tool_use("mcp__plugin_delta_web__fetch", {"url": "x"}, ago(1, minutes=3), session=sess, isSidechain=True),
+            # a Workflow agent's compaction summary quoting an earlier typed command
+            user_text("This session is being continued. Earlier: " + slash("alpha:run"), ago(1, minutes=4),
+                      session=sess, isSidechain=True, isCompactSummary=True),
+        ], rel=sub + "workflows/wf_abc/agent-a2.jsonl")
+        # journals hold launched/started/result records; a tool_use here would make reading one visible
+        self.h.transcript([{"type": "launched", "timestamp": ago(1, minutes=5)},
+                           tool_use("Skill", {"skill": "alpha:tdd"}, ago(1, minutes=6), session=sess)],
+                          rel=sub + "workflows/wf_abc/journal.jsonl")
+        files = sm.transcript_files(sm.Ctx(self.h.home, self.h.project, self.h.state))
+        self.assertEqual(len(files), 3)
+        self.assertNotIn("journal.jsonl", [f.name for f in files])
+        st = self.h.usage()
+        items = {r["id"]: r for r in st["items"]}
+        self.assertEqual((items["alpha:tdd"]["uses"], items["alpha:tdd"]["user"]), (3, 0))
+        self.assertNotIn("alpha:run", items)
+        self.assertEqual(st["plugins"]["delta"]["mcp_calls"], 1)
+        self.assertNotIn("delta", st["unused_enabled_plugins"])
+
+    def test_harness_loaded_skills_and_quoted_commands_are_not_user_commands(self):
+        self.h.transcript([
+            user_text(slash("alpha:run"), ago(1)),  # typed by the user: counts
+            # loaded by the harness next to a Workflow call (real shape: no slash, isMeta)
+            user_text("<command-message>alpha:tdd</command-message>\n<command-name>alpha:tdd</command-name>\n"
+                      "<skill-format>true</skill-format>", ago(1, minutes=1), isMeta=True, turnCompanion=True),
+            user_text(slash("alpha:tdd"), ago(1, minutes=2), isMeta=True),  # Claude Code's own scan skips isMeta
+            user_text("Summary of the chat. The user ran " + slash("alpha:tdd"), ago(1, minutes=3), isCompactSummary=True),
+            user_text("<command-name>alpha:tdd</command-name>", ago(1, minutes=4)),  # no slash: not typed
+        ])
+        st = self.h.usage()
+        items = {r["id"]: r for r in st["items"]}
+        self.assertEqual(items["alpha:run"]["user"], 1)
+        self.assertNotIn("alpha:tdd", items)
+
+    def test_parse_health_counts_files_lines_tool_calls_and_problems(self):
+        self.h.transcript([
+            tool_use("Skill", {"skill": "alpha:tdd"}, ago(1)),
+            tool_use("Bash", {"command": "ls"}, ago(1, minutes=1)),
+            '{"type": "assistant", "message": {"content": [{"type": "tool_use", "na',  # cut off mid-write
+            {"type": "model-turn", "timestamp": ago(1, minutes=2), "sessionId": "s1",
+             "content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "alpha:tdd"}}]},  # renamed type
+            tool_use("Skill", {"skillName": "alpha:tdd"}, ago(1, minutes=3)),  # renamed input field
+        ])
+        ph = self.h.usage()["parse_health"]
+        self.assertEqual((ph["files"], ph["lines"], ph["bad_lines"]), (1, 5, 1))
+        self.assertEqual((ph["tool_calls"], ph["events"], ph["unrecognised_skill_calls"]), (3, 1, 1))
+        self.assertEqual(ph["unknown_record_types"], {"model-turn": 1})
+        self.assertTrue(any("model-turn" in w for w in ph["warnings"]), ph["warnings"])
+        self.assertTrue(any("Skill call" in w for w in ph["warnings"]), ph["warnings"])
+        code, out, err = self.h.run("usage")
+        self.assertIn("Transcripts: 1 file(s), 5 line(s), 3 tool call(s) -> 1 usage event(s)", out)
+        self.assertIn("1 unparseable line(s) skipped", out)
+        self.assertIn("unknown record types: model-turn x1", out)
+
+    def test_warns_when_many_transcript_lines_yield_no_tool_calls(self):
+        # what a Claude Code release that renamed the tool-call blocks would look like
+        self.h.transcript([{"type": "assistant", "timestamp": ago(1, minutes=i), "sessionId": "s1", "cwd": "/x/project",
+                            "message": {"content": [{"type": "tool_call", "name": "Skill", "input": {"skill": "alpha:tdd"}}]}}
+                           for i in range(120)])
+        code, out, err = self.h.run("usage")
+        self.assertIn("WARNING: 120 transcript lines but no tool calls recognised", out)
+        st = self.h.usage()
+        self.assertTrue(st["parse_health"]["warnings"])
+
+    def test_healthy_transcripts_give_no_warning(self):
+        self.h.transcript([tool_use("Bash", {"command": "ls"}, ago(1, minutes=i)) for i in range(150)])
+        code, out, err = self.h.run("usage")
+        self.assertNotIn("WARNING", out)
+        self.assertEqual(self.h.usage()["parse_health"]["warnings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
