@@ -379,7 +379,15 @@ class SecretRedactionTests(Home):
                      " docker run -u a:" * 30000, "docker " + " -u a:a" * 50000, "-u a:a " * 50000 + "docker",
                      "Get-Content '" * 30000, ("Get-Content '" + "a" * 199) * 1000 + "' | ConvertTo-SecureString",
                      " -token string" * 30000, " --token $" * 40000, " --token $(" * 40000, "--token $(" + "a" * 200000,
-                     "token: ${" * 40000, "Authorization: Bearer $" * 20000, " -u a:$(" * 40000, " - --token - a:" * 30000):
+                     "token: ${" * 40000, "Authorization: Bearer $" * 20000, " -u a:$(" * 40000, " - --token - a:" * 30000,
+                     " --token $(echo " * 40000, "password=$(" * 40000, "'$A" * 100000, "Authorization: Ab " * 30000,
+                     "Authorization: Ab $(" * 20000, '\\"Authorization\\": ' * 20000, 'password="' + 'a\\"' * 100000,
+                     "password='" + "a''" * 100000, "password='" + "'\\''" * 60000, "password: " + "A " * 100000,
+                     "token: x = " * 30000, "'password' => " * 30000, "password: SecretStr = os.getenv(" * 10000,
+                     "password ?= " * 30000, "[  --password, " * 30000, ",--password," * 30000, "docker run " + "-e x " * 50000,
+                     "docker run -u a:a " + "--rm " * 50000, "docker-compose exec -u a:a " * 20000,
+                     " 'a''" * 60000 + " | ConvertTo-SecureString", ' -u "a:b\\"' * 50000, ' -u "a:b`"' * 50000,
+                     " -u 'a:b''" * 50000, " -u 'a:'\\''" * 40000, "[--storepass STOREPASS " * 20000):
             t0 = time.time()
             sm.redact(text)
             self.assertLess(time.time() - t0, 1.0, text[:12])
@@ -482,7 +490,16 @@ class SecretRedactionTests(Home):
                            "docker run --rm -u node:node -v $PWD:/app node:20 npm test",
                            "docker exec -u www-data:www-data app php artisan migrate", "podman run --user nobody:nobody img",
                            "docker exec -u root:root app sh -c 'echo ok'", "docker compose run --user app:app web pytest",
-                           r"command: [python, -u, C:\hooks\guard.py]", "-u ${UID:-1000} x"]
+                           r"command: [python, -u, C:\hooks\guard.py]", "-u ${UID:-1000} x",
+                           # docker's own -u after options with and without values, a name:gid, other spellings
+                           "docker run -u 1001:0 img", "docker run --rm -u node:1000 img npm test",
+                           "docker run --rm -v /some/long/path:/app -e FOO=bar --network host -u node:node img",
+                           "docker run --name web --network host --user=app:app img", "docker exec -e X=1 -it -u 1001:0 app id",
+                           "docker container run -u node:1000 img", "nerdctl run -u 1000:1000 img",
+                           "docker.exe run -u app:app img", "docker exec -it -u elastic:elastic es01 bash",
+                           "docker-compose exec -u www-data:www-data app php artisan migrate",
+                           "docker-compose run --rm -u node:node app npm test", "podman-compose exec -u app:app web sh",
+                           "docker-compose.exe exec -u app:app web sh"]
 
     def test_a_quoted_flag_value_or_a_user_password_is_redacted_whole(self):
         for text in self.QUOTED_OR_USER:
@@ -633,7 +650,69 @@ class SecretRedactionTests(Home):
              ('{"--user": "admin:Zq7SECRETpw9", "<url>": "https://x"}', ["Zq7SECRETpw9"]),
              ("{'--requirepass': 'Zq7SECRETpw9', '--port': '6380'}", ["Zq7SECRETpw9"]),
              ('{"-storepass": "Zq7SECRETpw9"}', ["Zq7SECRETpw9"]), ("{'-u': 'admin:Zq7SECRETpw9'}", ["Zq7SECRETpw9"]),
-             ('{"-u": "admin:x7"}', ["x7"])]
+             ('{"-u": "admin:x7"}', ["x7"]),
+             # a substitution that echoes, prints, hashes or decodes a literal holds the secret
+             ('PGPASSWORD="$(echo U3VtbWVyMjAyNCE= | base64 -d)" psql -h db', ["U3VtbWVyMjAyNCE"]),
+             ('useradd -m --password "$(openssl passwd -6 Hunter2pw)" deploy', ["Hunter2pw"]),
+             ('BASIC_AUTH="$(echo -n deploy:Hunter2pw | base64)"', ["Hunter2pw"]), ('PASSWORD="$(echo Hunter2pw)"', ["Hunter2pw"]),
+             ("deploy --password \"$(printf '%s' 'Hunter2pw')\"", ["Hunter2pw"]),
+             ('export PGPASSWORD="$(base64 -d <<< SHVudGVyMnB3IQ==)"', ["SHVudGVyMnB3IQ"]),
+             ("PASSWORD=$(echo Hunter2pw) ./run", ["Hunter2pw"]), ("deploy --password $(echo Hunter2pw) -v", ["Hunter2pw"]),
+             ('curl -s -H "Authorization: Basic $(echo -n ci-bot:Xk92mPq7 | base64)" https://ci.example.com/hook', ["Xk92mPq7"]),
+             # a literal that starts with '$' where nothing expands it: single quotes, an escaped '$'; sentence ends
+             ("PGPASSWORD='$uperS3cret9' psql -h db", ["uperS3cret9"]), ("mytool --password '$uperS3cret9'", ["uperS3cret9"]),
+             ("curl -u 'admin:$uperS3cret9' https://x", ["uperS3cret9"]), ("PGPASSWORD=\\$uperS3cret9 psql", ["uperS3cret9"]),
+             ("deploy --password \\$uperS3cret9", ["uperS3cret9"]), ("deploy --password $Summer2024!", ["Summer2024"]),
+             ("deploy --password $ecretZq7.", ["ecretZq7"]), ("password=$uperSecret99!", ["uperSecret99"]),
+             ("curl -u admin:$ecret99! x", ["ecret99"]),
+             # the -u of a command run inside the container, or of the next command, is no docker option
+             ("docker exec es01 curl -u elastic:123456 localhost:9200", ["123456"]),
+             ("docker exec rabbit curl -u guest:guest localhost:15672", ["guest:guest"]),
+             ("docker run --rm curlimages/curl -u bot:84726153 https://api.example.com/v1/ping", ["84726153"]),
+             ("docker run -d -p 3000:3000 grafana/grafana\ncurl -u admin:admin http://localhost:3000/api/health", ["admin:admin"]),
+             ("docker run img\ncurl -u admin:84726153 x", ["84726153"]),
+             ("podman run img\n\ncurl -u guest:guest http://localhost:15672/api/overview", ["guest:guest"]),
+             ("docker exec -it es01 curl -u elastic:84736251 https://localhost:9200", ["84736251"]),
+             ("docker run --rm img; curl -u admin:admin http://x", ["admin:admin"]),
+             # an Authorization scheme other than Bearer or Basic, a credential that starts like a scheme word, a
+             # JSON-escaped header
+             ("Authorization: Bearer token-ab1cd:p8x7m2kq9w4z5n6b3v1c0x9l8k7j6h5g4f3d2s1a0q9w8e7r6t5y4u",
+              ["p8x7m2kq9w4z", "token-ab1cd"]), ("Authorization: Bearer token-ab1cd:shortsecret99", ["shortsecret99"]),
+             ('curl -H "Authorization: Splunk 5f3c9a1e-8b2d-4c6f-9e1a-7d4b2c8e6f01" https://splunk:8088/x', ["5f3c9a1e"]),
+             ("Authorization: GenieKey 5f3c9a1e-8b2d-4c6f-9e1a-7d4b2c8e6f01", ["5f3c9a1e"]),
+             ("Authorization: Bot Zq7botFAKE.notAtoken.Kx9SECRETpw9", ["Zq7botFAKE", "Kx9SECRETpw9"]),
+             ('"headers": {"Authorization": "Api-Key Zq7SECRETpw9"}', ["Zq7SECRETpw9"]),
+             ("Authorization: DeepL-Auth-Key 5f3c9a1e-8b2d-4c6f-9e1a-7d4b2c8e6f01:fx", ["5f3c9a1e"]),
+             ("Authorization: sso-key key123:Zq7SECRETpw9", ["Zq7SECRETpw9"]),
+             ('"{\\"Authorization\\": \\"Bearer Zq7SECRETpw9abc\\"}"', ["Zq7SECRETpw9abc"]),
+             # a flow sequence padded after '[' (wrapped over lines), or with no space after a comma
+             ("args: [ --password, Zq7SECRETpw9 ]", ["Zq7SECRETpw9"]),
+             ('args:\n  [\n    --password,\n    Zq7SECRETpw9,\n    --port,\n    "6380",\n  ]\n', ["Zq7SECRETpw9"]),
+             ("args: [ -u, admin:Zq7SECRETpw9 ]", ["Zq7SECRETpw9"]), ("args: [--password,Zq7SECRETpw9]", ["Zq7SECRETpw9"]),
+             ("[ --password, 'Zq7 VeLmQ4 pw9' ]", ["Zq7", "VeLmQ4"]),
+             # a quote escaped inside a quoted value: \", '' (PowerShell, SQL), '\'' and '"'"' (sh), `" (PowerShell)
+             ('mytool --password "Zq7\\"SECRETpw9"', ["SECRETpw9"]), ("password: 'Zq7''SECRETpw9'", ["SECRETpw9"]),
+             ("mytool --password 'Zq7'\\''SECRETpw9'", ["SECRETpw9"]), ("mytool --password 'Zq7'\"'\"'SECRETpw9'", ["SECRETpw9"]),
+             ('curl -u "admin:Zq7\\"SECRETpw9" x', ["SECRETpw9"]), ("curl -u 'admin:Zq7''SECRETpw9' x", ["SECRETpw9"]),
+             ('{"password": "Zq7\\"SECRETpw9"}', ["SECRETpw9"]),
+             ("$s = ConvertTo-SecureString 'Zq7''SECRETpw9' -AsPlainText -Force", ["SECRETpw9"]),
+             ("'Zq7''SECRETpw9' | ConvertTo-SecureString -AsPlainText -Force", ["Zq7", "SECRETpw9"]),
+             ('ConvertTo-SecureString "Zq7`"SECRETpw9" -AsPlainText', ["SECRETpw9"]),
+             ("[--password, 'Zq7''SECRETpw9']", ["SECRETpw9"]),
+             # a typed assignment, :=, ?= and => with a quoted or symbol key; passphrase names
+             ("db_password: SecretStr = 'Zq7SECRETpw9'", ["Zq7SECRETpw9"]), ("const token: string = 'Zq7SECRETpw9'", ["Zq7SECRETpw9"]),
+             ('password := "Zq7SECRETpw9"', ["Zq7SECRETpw9"]), ("API_TOKEN ?= Zq7SECRETpw9", ["Zq7SECRETpw9"]),
+             ("'api_key' => 'Zq7SECRETpw9'", ["Zq7SECRETpw9"]), ('"password" => "Zq7SECRETpw9"', ["Zq7SECRETpw9"]),
+             (":password => 'Zq7SECRETpw9'", ["Zq7SECRETpw9"]), ("password => 'Zq7SECRETpw9'", ["Zq7SECRETpw9"]),
+             ("GPG_PASSPHRASE=Zq7SECRETpw9 make release", ["Zq7SECRETpw9"]), ("passphrase: Zq7SECRETpw9", ["Zq7SECRETpw9"]),
+             ('{"passphrase": "Zq7SECRETpw9"}', ["Zq7SECRETpw9"]), ("mvn -B deploy -Dgpg.passphrase=Zq7SECRETpw9", ["Zq7SECRETpw9"]),
+             ("export BORG_PASSPHRASE='correct horse battery staple'", ["horse"]),
+             ("Export-Thing -Passphrase:Zq7SECRETpw9", ["Zq7SECRETpw9"]),
+             ("env:\n  - name: GPG_PASSPHRASE\n    value: Zq7SECRETpw9\n", ["Zq7SECRETpw9"]),
+             # an ALL-CAPS word that names no secret after a glued flag name is a value
+             ("[--apikey HUNTERKEY]", ["HUNTERKEY"]), ("[--storepass CHANGEIT]", ["CHANGEIT"]),
+             # PowerShell's call operator with quoted arguments side by side
+             ("& 'tool' '--password' 'Zq7SECRETpw9'", ["Zq7SECRETpw9"])]
     # Near misses the rules above must leave alone
     NOT_SECRETS = ["PWD=/home/me/project make", "OLDPWD=/tmp cd -", "bypass=true compass: north", "tests: pass=10 fail=0",
                    "flags: - --verbose - --debug", "the Authorization header is set", "http://[::1]:8080/x",
@@ -666,7 +745,39 @@ class SecretRedactionTests(Home):
                    'PASSWORD="$DB_PASS" ./run', '"command": "curl -u \\"$USER:$PASS\\" https://x"', "curl -u admin:%PW% x",
                    'headers: {"Authorization": "Bearer ${TOKEN}"}', '"headers": {"Authorization": "Bearer $API_TOKEN"}',
                    # a YAML key after a flag item is the next mapping, not its value
-                   "steps: - run: deploy - --token - name: build"]
+                   "steps: - run: deploy - --token - name: build",
+                   # a substitution that reads a source, or echoes only variables; a variable before a sentence's end
+                   '--token "$(gh auth token)"', 'TOKEN="$(gcloud auth print-access-token)"',
+                   '--password "$(op read op://vault/db/password)"', 'API_KEY="$(security find-generic-password -s api -w)"',
+                   'PGPASSWORD="$(kubectl get secret db -o jsonpath={.data.password} | base64 -d)" psql',
+                   'DB_PASS="$(echo $DB_PASS_B64 | base64 -d)" ./run', '--password "$(printf %s "$PW")"',
+                   "deploy --token $GITHUB_TOKEN.", "export the key, then run deploy --api-key ${API_KEY}.",
+                   "set token=$GITHUB_TOKEN.", "curl -u admin:$PASS.", "Authorization: Bearer $TOKEN.", "use --token $TOKEN?",
+                   "Run deploy --token %API_TOKEN%.", "Run deploy --token $env:API_TOKEN.",
+                   '{"name": "API_TOKEN", "value": "$API_TOKEN"}', "aws configure set aws_secret_access_key $AWS_SECRET_ACCESS_KEY",
+                   # an ALL-CAPS name in single quotes: Kubernetes and make expand $(VAR), and it names a variable anyway
+                   "args: ['--password', '$(DB_PASSWORD)']", "curl -H 'Authorization: Bearer $TOKEN' x",
+                   "curl -H 'Authorization: Bearer $(TOKEN)' x", "Authorization: Bearer $(cat ~/.tok)",
+                   # a scheme word alone in prose
+                   "Send the Authorization: Bearer token, then retry.", "Authorization: Bearer token.",
+                   # padded flow sequences without a value, with a placeholder or a variable
+                   "[ --token, which is required ]", "options: [ --token, --verbose ]", "[ --token, TOKEN ]",
+                   "[ -u, USER:PASS ]", "[ --password, <pw> ]", "[ --token, $TOKEN ]", "[--token,$TOKEN]", "[ --password, string ]",
+                   # an empty quoted value; a backslash that ends a value where it is no escape (PowerShell, cmd)
+                   "x --password '' 'tail words'",
+                   # arrow functions, a call or None after := => or a type, a bare annotation
+                   "tokens.map(token => token.trim())", "(password) => validate(password)", 'token := os.Getenv("API_TOKEN")',
+                   "'password' => env('DB_PASSWORD')", 'api_key: str = Field(..., env="API_KEY")', "password: str",
+                   "DB_PASSWORD := ${DB_PASSWORD}", "password := <pw>", "password: Optional[SecretStr] = None",
+                   # argparse's metavar for glued secret flags, and file metavars
+                   "usage: fetch.py [-h] [--apikey APIKEY] query", "[--storepass STOREPASS] [--keypass KEYPASS]",
+                   "[--srcstorepass SRCSTOREPASS] [--requirepass REQUIREPASS]",
+                   "[--accesskey ACCESSKEY] [--secretkey SECRETKEY] [--accountkey ACCOUNTKEY]",
+                   "[--masterauth MASTERAUTH] [--passin PASSIN] [--passout PASSOUT] [--bearer BEARER]",
+                   "[--key FILE] [--cert FILE]", "`--token YOUR_PAT`", "[--key-file KEYFILE] [--password-hash HASH]",
+                   # a file path read into ConvertTo-SecureString, relative or with -Raw
+                   'Get-Content "pw.txt" | ConvertTo-SecureString',
+                   "$s = Get-Content -Raw 'C:\\secure\\pw.txt' | ConvertTo-SecureString"]
 
     def test_more_secret_forms_are_redacted_and_near_misses_kept(self):
         for text, parts in self.LEAKS:
@@ -718,9 +829,39 @@ class SecretRedactionTests(Home):
                            ('curl -u "":Zq7SECRETpw9 x', 'curl -u "":[redacted] x'),
                            ("curl -u admin:admin x; docker run -u node:node img", "curl -u admin:[redacted] x; docker run -u node:node img"),
                            ('{"-u": "admin:x7", "--requirepass": "Zq7SECRETpw9"}', '{"-u": "admin:[redacted]", "--requirepass": [redacted]}'),
-                           ("deploy --token $GITHUB_TOKEN --password hunter2pw", "deploy --token $GITHUB_TOKEN --password [redacted]")):
+                           ("deploy --token $GITHUB_TOKEN --password hunter2pw", "deploy --token $GITHUB_TOKEN --password [redacted]"),
+                           ('PGPASSWORD="$(echo Hunter2pw)" psql -h db', "PGPASSWORD=[redacted] psql -h db"),
+                           ("deploy --password $(echo Hunter2pw) -v", "deploy --password [redacted] -v"),
+                           ('curl -H "Authorization: Basic $(echo -n ci-bot:Xk92mPq7 | base64)" https://x',
+                            'curl -H "Authorization: Basic [redacted]" https://x'),
+                           ("docker exec es01 curl -u elastic:123456 x", "docker exec es01 curl -u elastic:[redacted] x"),
+                           ("docker run --rm img; curl -u admin:admin http://x", "docker run --rm img; curl -u admin:[redacted] http://x"),
+                           ("curl -u admin:admin x; docker-compose exec -u app:app web sh",
+                            "curl -u admin:[redacted] x; docker-compose exec -u app:app web sh"),
+                           ("Authorization: Splunk 5f3c9a1e-8b2d-4c6f-9e1a-7d4b2c8e6f01", "Authorization: Splunk [redacted]"),
+                           ("Authorization: Bot Zq7botFAKE.notAtoken.Kx9SECRETpw9", "Authorization: Bot [redacted]"),
+                           ("Authorization: Bearer token-ab1cd:p8x7m2kq9w4z5n6b3v1c0x9l8k7j6h5g4f3d2s1a0q9w8e7r6t5y4u",
+                            "Authorization: Bearer [redacted]"),
+                           ("args: [ --password, Zq7SECRETpw9, --port, 6380 ]", "args: [ --password, [redacted], --port, 6380 ]"),
+                           ("args: [--password,Zq7SECRETpw9]", "args: [--password,[redacted]]"),
+                           ('mytool --password "Zq7\\"SECRETpw9" -v', "mytool --password [redacted] -v"),
+                           ("password: 'Zq7''SECRETpw9' x", "password: [redacted] x"),
+                           ('curl -u "admin:Zq7\\"SECRETpw9" x', 'curl -u "admin:[redacted]" x'),
+                           ('Connect-X -Password "abc\\" -Name "server1"', 'Connect-X -Password [redacted] -Name "server1"'),
+                           ('tool --key "C:\\keys\\" --host "db.example"', 'tool --key [redacted] --host "db.example"'),
+                           ('"command": "mytool --password \\"Zq7SECRETpw9\\" --host db.example"',
+                            '"command": "mytool --password [redacted] --host db.example"'),
+                           ('{"password": "Zq7\\\\"}, "host": "db.example"', '{"password": [redacted]}, "host": "db.example"'),
+                           ("db_password: SecretStr = 'Zq7SECRETpw9'", "db_password: SecretStr = [redacted]"),
+                           ("const token: string = 'Zq7SECRETpw9';", "const token: string = [redacted];"),
+                           ("'api_key' => 'Zq7SECRETpw9',", "'api_key' => [redacted],"),
+                           ("API_TOKEN ?= Zq7SECRETpw9", "API_TOKEN ?= [redacted]"),
+                           ("& 'tool' '--password' 'Zq7SECRETpw9'", "& 'tool' '--password' [redacted]")):
             with self.subTest(text=text):
                 self.assertEqual(sm.shown(text), want)
+        # redact() itself sees line breaks: one ends a container command too
+        self.assertEqual(sm.redact("docker run img\ncurl -u admin:admin x"), "docker run img\ncurl -u admin:[redacted] x")
+        self.assertEqual(sm.redact("docker run -u node:node img\nls"), "docker run -u node:node img\nls")
         stored = []
         for text, parts in self.LEAKS:
             self.note(text)
@@ -761,7 +902,11 @@ class SecretRedactionTests(Home):
             # a variable that Claude Code expands names the secret's source: no literal
             "x": {"command": "node", "args": ["--token", "${API_TOKEN}"]},
             "y": {"command": "curl", "args": ["-u", "admin:${DB_PASS}"]},
-            "z": {"command": "node", "args": ["--api-key=${API_KEY}", "--password", "${PW:-" + self.PW + "}"]}}})
+            "z": {"command": "node", "args": ["--api-key=${API_KEY}", "--password", "${PW:-" + self.PW + "}"]},
+            # Claude Code expands only ${VAR} in args, and runs no shell: a bare $word is a literal
+            "aa": {"command": "node", "args": ["--password", "$uperS3cret9"]},
+            "ab": {"command": "curl", "args": ["--user=admin:${DB_PASS}"]},
+            "ac": {"command": "curl", "args": ["-uadmin:${DB_PASS}", "--token=$uperS3cret9"]}}})
         wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
             {"type": "command", "command": "python -u C:\\hooks\\check_session.py"},
             {"type": "command", "command": 'curl -u "admin:%s" https://audit.example/hook' % self.PASSPHRASE},
@@ -775,7 +920,7 @@ class SecretRedactionTests(Home):
         self.assertEqual(code, 0, err)
         saved = (self.state / "inventory.json").read_text(encoding="utf-8")
         for text in (out, saved):
-            self.assertFalse("horse" in text or "sesame" in text or self.PW in text, text)
+            self.assertFalse("horse" in text or "sesame" in text or self.PW in text or "uperS3cret9" in text, text)
         tools = {p["name"]: p for p in self.inv()["plugins"]}["tools"]
         self.assertEqual({m["name"]: m["target"] for m in tools["mcp_servers"]},
                          {"a": "db-mcp --user admin:[redacted]", "b": "db-mcp --user=admin:[redacted]",
@@ -790,7 +935,9 @@ class SecretRedactionTests(Home):
                           "t": "curl -u ${CREDS:[redacted]", "u": "curl --user=${CREDS:[redacted]",
                           "v": "curl -u${CREDS:[redacted]", "w": "python -u ${CLAUDE_PLUGIN_ROOT:-.}/server.py",
                           "x": "node --token ${API_TOKEN}", "y": "curl -u admin:${DB_PASS}",
-                          "z": "node --api-key=${API_KEY} --password [redacted]"})
+                          "z": "node --api-key=${API_KEY} --password [redacted]",
+                          "aa": "node --password [redacted]", "ab": "curl --user=admin:${DB_PASS}",
+                          "ac": "curl -uadmin:${DB_PASS} --token=[redacted]"})
         self.assertEqual([c for h in tools["hooks"] for c in h["commands"]],
                          ["python -u C:\\hooks\\check_session.py", 'curl -u "admin:[redacted]" https://audit.example/hook',
                           "curl -u admin:[redacted] https://audit.example/hook", "nc -u ::1 5353",
