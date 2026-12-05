@@ -847,5 +847,66 @@ class FeedbackLedgerReadTests(unittest.TestCase):
         self.assertIn("NEG-FEEDBACK x1 from 1 session ", out)
 
 
+
+class OutOfRangeValueTests(unittest.TestCase):
+    """Well-formed values out of range are skipped, never stored or fatal: a year-9999 timestamp (its day
+    marker would overflow), a session that is not text, an infinite count in ~/.claude.json. The ledger is
+    append-only, so one bad record stored would break every later run."""
+
+    def setUp(self):
+        self.h = Home()
+        self.addCleanup(self.h.cleanup)
+        self.h.plugin("alpha", skills=("tdd", "lint"))
+
+    def ok(self, *argv):
+        code, out, err = self.h.run(*argv)
+        self.assertEqual((code, "Traceback" in err), (0, False), (argv, err[-300:]))
+        return out
+
+    def test_a_far_future_transcript_line_is_not_recorded(self):
+        self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, "9999-12-31T10:00:00Z", session="s9"),
+                           tool_use("Skill", {"skill": "alpha:lint"}, ago(1))])
+        for argv in (("usage",), ("usage",), ("report", "--no-record"), ("report",)):
+            self.ok(*argv)
+        recs = sm.read_jsonl(self.h.ledger)
+        self.assertTrue(recs)
+        self.assertEqual([r for r in recs if not r["ts"].startswith(ago(1)[:4])], [])
+        self.assertEqual([r["id"] for r in self.h.usage()["items"]], ["alpha:lint"])
+
+    def test_bad_records_already_in_the_ledger_are_skipped_and_counted(self):
+        good = {"ts": ago(1), "session": "s1", "project": "", "kind": "skill", "name": "alpha:tdd", "source": "model"}
+        bad = [dict(good, ts="9999-12-31T00:00:00Z", kind="session", name="", source=""),  # an older version stored it
+               dict(good, ts="0001-01-01T00:00:00Z"), dict(good, ts=12345), dict(good, session=["a"]),
+               dict(good, project=["p"]), dict(good, kind=7), dict(good, name={"x": 1}), dict(good, source=None)]
+        wt(self.h.ledger, "".join(json.dumps(r) + "\n" for r in [good] + bad))
+        before = self.h.ledger.read_bytes()
+        st = self.h.usage("--no-record")
+        self.assertEqual(st["ledger"]["skipped_lines"], len(bad))
+        self.assertEqual([(r["id"], r["uses"]) for r in st["items"]], [("alpha:tdd", 1)])
+        self.assertIn("NOTE: %d unreadable ledger line(s) skipped" % len(bad), self.ok("usage", "--no-record"))
+        for argv in (("usage",), ("report",), ("report", "--json", "--no-record")):
+            self.ok(*argv)
+        self.assertEqual(self.h.ledger.read_bytes(), before, "the append-only ledger is never rewritten")
+
+    def test_a_session_id_that_is_not_text_is_recorded_as_the_files_session(self):
+        self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(1), session=["a"])])
+        self.assertEqual([(r["id"], r["sessions"]) for r in self.h.usage()["items"]], [("alpha:tdd", 1)])
+        self.assertEqual({r["session"] for r in sm.read_jsonl(self.h.ledger)}, {"s1"})
+        self.ok("report")
+
+    def test_an_infinite_counter_is_ignored(self):
+        wt(self.h.home / ".claude.json",
+           '{"skillUsage": {"alpha:tdd": {"usageCount": 1e400, "lastUsedAt": %d}, '
+           '"alpha:lint": {"usageCount": NaN, "lastUsedAt": %d}, "lint": {"usageCount": 2, "lastUsedAt": 1e400}}, '
+           '"pluginUsage": {"alpha@synced": {"usageCount": 1e400, "lastUsedAt": 1}}}' % (ms_ago(1), ms_ago(1)))
+        st = self.h.usage("--no-record")
+        self.assertEqual(st["counters"]["status"], "read")
+        self.assertEqual(sorted(st["counters"]["skills"]), ["alpha:lint"])
+        self.assertEqual(st["counters"]["skills"]["alpha:lint"]["lifetime_uses"], 2)
+        self.assertEqual(st["counters"]["plugins"], {})
+        for argv in (("usage", "--no-record"), ("report", "--no-record"), ("report", "--json", "--no-record")):
+            self.ok(*argv)
+
+
 if __name__ == "__main__":
     unittest.main()

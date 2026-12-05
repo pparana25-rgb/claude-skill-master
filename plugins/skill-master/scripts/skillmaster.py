@@ -2172,9 +2172,10 @@ def iter_transcript_events(files, health=None):
                 if relevant and (not isinstance(rtype, str) or rtype not in KNOWN_RECORD_TYPES):
                     unknown[str(rtype)] += 1
                 # Only what the statistics use: when, which session, which project folder.
+                sid = ev.get("sessionId")
                 base = {
                     "ts": ev.get("timestamp"),
-                    "session": ev.get("sessionId") or f.stem,
+                    "session": sid if isinstance(sid, str) and sid else f.stem,
                     "project": project_label(ev.get("cwd"), home_keys) if isinstance(ev.get("cwd"), str) else "",
                 }
                 when = parse_ts(base["ts"])
@@ -2263,6 +2264,35 @@ def print_parse_health(ph):
         say("WARNING: %s", w)
 
 
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_EVENT_TEXT = ("session", "project", "kind", "name", "source")
+
+
+def _event_time(e, latest):
+    """The time of a usage record, or None when the record is not one this tool writes: its ts does not
+    parse to a time from 1970 to `latest`, or a text field holds something else. The ledger is
+    append-only, so a bad record is skipped on every read: a year-9999 marker would overflow its day's
+    end, and a session that is a list cannot be counted."""
+    if not isinstance(e, dict) or not all(isinstance(e.get(k, ""), str) for k in _EVENT_TEXT):
+        return None
+    t = parse_ts(e.get("ts"))
+    return t if t is not None and _EPOCH <= t <= latest else None
+
+
+def _latest():
+    """The newest time a usage record may carry: now, plus a day for another machine's clock."""
+    return now_utc() + dt.timedelta(days=1)
+
+
+def _read_ledger(path, stats, latest):
+    """The usage ledger's records that _event_time accepts, each event once. Lines that are not JSON
+    and records it rejects are counted in stats["skipped"]."""
+    recs = read_jsonl(path, stats)
+    good = [e for e in recs if _event_time(e, latest) is not None]
+    stats["skipped"] = stats.get("skipped", 0) + len(recs) - len(good)
+    return _dedupe_events(good)
+
+
 def _event_key(e):
     return "|".join(str(e.get(k, "")) for k in ("session", "ts", "kind", "name", "source"))
 
@@ -2302,11 +2332,11 @@ def collect_usage(ctx, days, record=True, info=None):
     after cleanupPeriodDays (30 by default), so a short-window run must not leave older events
     unrecorded. `days` limits only what usage_stats reports."""
     info = {} if info is None else info
-    health = {}
-    fresh = list(iter_transcript_events(transcript_files(ctx), health))
+    health, latest = {}, _latest()
+    fresh = [e for e in iter_transcript_events(transcript_files(ctx), health) if _event_time(e, latest)]
     info["parse_health"] = parse_health(health)
     stats = {}
-    ledger = _dedupe_events(read_jsonl(ctx.usage_file, stats))
+    ledger = _read_ledger(ctx.usage_file, stats, latest)
     new = _new_events(fresh, ledger)
     if record and new:
         _ensure_private_dir(ctx.usage_file.parent)
@@ -2314,7 +2344,7 @@ def collect_usage(ctx, days, record=True, info=None):
         if lock.acquire():
             try:
                 stats = {}
-                ledger = _dedupe_events(read_jsonl(ctx.usage_file, stats))
+                ledger = _read_ledger(ctx.usage_file, stats, latest)
                 new = _new_events(fresh, ledger)
                 if new:
                     append_jsonl(ctx.usage_file, new, locked=True)
@@ -2358,8 +2388,8 @@ def _counter_entry(v):
     if not isinstance(v, dict):
         return None
     n, t = v.get("usageCount"), v.get("lastUsedAt")
-    if isinstance(n, bool) or not isinstance(n, (int, float)) or n < 0:
-        return None
+    if isinstance(n, bool) or not isinstance(n, (int, float)) or n < 0 or (isinstance(n, float) and not math.isfinite(n)):
+        return None  # 1e400 in the file parses to infinity
     when = None
     if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:  # epoch milliseconds
         try:
@@ -2442,8 +2472,9 @@ def usage_stats(events, inv, days, counters=None):
     def item_rec(sid):
         return per_item.setdefault(sid, new_rec(id=sid, user=0, model=0, lifetime_uses=None, counter_last_used=None))
 
+    latest = _latest()
     for e in events:
-        t = parse_ts(e.get("ts"))
+        t = _event_time(e, latest)
         if t is None:
             continue
         span[0] = t if span[0] is None or t < span[0] else span[0]
