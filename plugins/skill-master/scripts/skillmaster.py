@@ -212,12 +212,34 @@ def read_json_text(path, bom="utf8"):
         return None
 
 
+MAX_JSON_DEPTH = 100  # no Claude Code file nests a tenth as deep
+
+
+def parse_json(text):
+    """json.loads for text this tool did not write. ValueError also for JSON nested more than MAX_JSON_DEPTH
+    levels: past the recursion limit (about 1,000 levels on Python 3.8) json raises RecursionError, and
+    below it the code that walks the result (text_of, clean_data, json.dumps) would."""
+    try:
+        data = json.loads(text)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply")
+    stack = [(data, 1)] if isinstance(data, (dict, list)) else []
+    while stack:
+        v, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError("JSON nested more than %d levels deep" % MAX_JSON_DEPTH)
+        for x in (v.values() if isinstance(v, dict) else v):
+            if isinstance(x, (dict, list)):
+                stack.append((x, depth + 1))
+    return data
+
+
 def load_json(path, bom="utf8"):
     text = read_json_text(path, bom)
     if text is None:
         return None
     try:
-        return json.loads(text)
+        return parse_json(text)
     except ValueError:
         return None
 
@@ -432,7 +454,7 @@ def read_jsonl(path, stats=None):
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line.lstrip("\ufeff"))
+                    rec = parse_json(line.lstrip("\ufeff"))
                 except ValueError:
                     skipped += 1
                     continue
@@ -1131,7 +1153,16 @@ def _component_json(path, root, effect, issues):
         issues.append("bom-in-json: %s starts with a UTF-8 BOM, which Claude Code cannot parse: %s. "
                       "Re-save it as UTF-8 without BOM." % (_rel(path, root), effect))
         return None
-    return load_json(path, bom="none")
+    return _plugin_json(path, root, issues, bom="none")
+
+
+def _plugin_json(path, root, issues, bom="utf8"):
+    """load_json for a file in a plugin; one that is there but cannot be parsed is named in `issues`."""
+    data = load_json(path, bom=bom)
+    if data is None and Path(path).is_file():
+        issues.append("bad-json: %s cannot be parsed (not JSON, or nested more than %d levels deep); "
+                      "nothing in it was read" % (_rel(path, root), MAX_JSON_DEPTH))
+    return data
 
 
 _HOOKS_BOM = "its hooks do not run and the plugin may fail to load"
@@ -1208,7 +1239,7 @@ def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
     """One plugin's metadata and items. Whether it is enabled is set afterwards, with _set_state."""
     items, seen, issues = [], set(), []
     manifest = root / ".claude-plugin" / "plugin.json"
-    pj = None if _outside(manifest, root, issues, "plugin") else load_json(manifest)  # e.g. a link to ~/.claude.json
+    pj = None if _outside(manifest, root, issues, "plugin") else _plugin_json(manifest, root, issues)  # e.g. a link to ~/.claude.json
     pj = pj if isinstance(pj, dict) else {}
     name = str(pj.get("name") or root.name)
     key = extra.get("key") or (name + "@" + origin)
@@ -2130,7 +2161,7 @@ def iter_transcript_events(files, health=None):
                     if not found or set(found) <= seen_days:
                         continue
                 try:
-                    ev = json.loads(line)
+                    ev = parse_json(line)
                 except ValueError:
                     h["bad_lines"] += 1
                     continue
@@ -2349,7 +2380,7 @@ def read_claude_counters(ctx):
     out = {"file": path, "status": "missing", "skillUsage": {}, "pluginUsage": {}}
     try:
         with open(str(path), encoding="utf-8-sig") as fh:
-            data = json.load(fh)
+            data = parse_json(fh.read())
     except FileNotFoundError:
         return out
     except (OSError, ValueError):  # mid-rewrite, locked (Windows) or not JSON
@@ -3227,7 +3258,7 @@ def cmd_project_disable(ctx, a):
         # parse and diff the same text: Claude Code also reads settings saved with a BOM
         try:
             text = decode_json_bytes(raw, bom="settings")
-            data = json.loads(text.replace("\r\n", "\n"))
+            data = parse_json(text.replace("\r\n", "\n"))
         except ValueError:
             data = None
         if not isinstance(data, dict):

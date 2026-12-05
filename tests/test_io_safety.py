@@ -754,6 +754,94 @@ class ContainmentTests(unittest.TestCase):
         self.assertIn("outside-project: .claude/commands resolves to", project[0][0])
 
 
+def nested(depth):
+    """JSON text of `depth` nested arrays."""
+    return "[" * depth + "]" * depth
+
+
+class DeeplyNestedJsonTests(unittest.TestCase):
+    """A JSON file or line nested past what Python can walk is unreadable, never a crash. json raises
+    RecursionError past the recursion limit (about 1,000 levels on Python 3.8, deeper on 3.13); below it,
+    the code that walks the result would. 1100 levels parse on 3.13 and fail in json on 3.8; 100000 fail
+    in json on both."""
+
+    DEPTHS = (1100, 100000)
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.acct = self.fx.home / "plugins" / "synced" / "acct"
+
+    def ok(self, *argv):
+        code, out, err = run_main(["--claude-home", self.fx.home, "--project", self.fx.project,
+                                   "--state-dir", self.fx.state] + list(argv))
+        self.assertEqual((code, "Traceback" in err), (0, False), (argv, err[-300:]))
+        return out
+
+    def test_nested_plugin_files_are_flagged_and_the_rest_still_loads(self):
+        for depth in self.DEPTHS:
+            with self.subTest(depth=depth):
+                (self.acct / "p2" / ".claude-plugin" / "plugin.json").write_text(
+                    '{"name": "beta", "x": %s}' % nested(depth), encoding="utf-8")
+                (self.acct / "p1" / "hooks" / "hooks.json").write_text(
+                    '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": %s}]}]}}' % nested(depth),
+                    encoding="utf-8")
+                (self.acct / "p3" / ".mcp.json").write_text(
+                    '{"mcpServers": {"db": {"type": %s, "url": "https://db.invalid"}}}' % nested(depth),
+                    encoding="utf-8")
+                for argv in (("inventory",), ("search", "test driven"), ("overlaps",), ("report", "--no-record"),
+                             ("report", "--json", "--no-record"), ("usage", "--no-record")):
+                    self.ok(*argv)
+                plugins = {p["path"]: p for p in json.loads(self.ok("inventory", "--json"))["plugins"]}
+                for d, f in (("p2", ".claude-plugin/plugin.json"), ("p1", "hooks/hooks.json"), ("p3", ".mcp.json")):
+                    issues = plugins[str(self.acct / d)]["issues"]
+                    self.assertTrue(any(i.startswith("bad-json: " + f) for i in issues), (d, issues))
+                self.assertEqual(plugins[str(self.acct / "p1")]["hooks"], [])
+                self.assertIn("alpha:review", self.ok("inventory", "--items"), "the plugin's other parts still load")
+
+    def test_nested_project_settings_are_skipped_and_never_rewritten(self):
+        settings = self.fx.project / ".claude" / "settings.json"
+        for depth in self.DEPTHS:
+            with self.subTest(depth=depth):
+                text = '{"enabledPlugins": {"beta@synced": false}, "x": %s}\n' % nested(depth)
+                settings.write_text(text, encoding="utf-8")
+                self.ok("inventory")
+                self.ok("search", "release checklist")
+                code, out, err = run_main(["--claude-home", self.fx.home, "--project", self.fx.project,
+                                           "--state-dir", self.fx.state, "project-disable", "gamma@synced", "--apply"])
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("Traceback", err)
+                self.assertIn("refusing to edit it", err)
+                self.assertEqual(settings.read_text(encoding="utf-8"), text)
+
+    def test_nested_lines_in_transcripts_ledgers_and_counters_are_skipped(self):
+        good = {"type": "assistant", "timestamp": "2026-12-01T10:00:00Z", "sessionId": "s1", "cwd": "/x/project",
+                "message": {"content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "alpha:review"}}]}}
+        self.fx.state.mkdir(parents=True, exist_ok=True)
+        for depth in self.DEPTHS:
+            with self.subTest(depth=depth):
+                bad = json.dumps(good)[:-1] + ', "x": %s}' % nested(depth)
+                (self.fx.home / "projects" / "-project").mkdir(parents=True, exist_ok=True)
+                (self.fx.home / "projects" / "-project" / "s1.jsonl").write_text(
+                    json.dumps(good) + "\n" + bad + "\n", encoding="utf-8")
+                (self.fx.state / "usage-events.jsonl").write_text(
+                    '{"ts": "2026-12-01T09:00:00Z", "session": "s0", "kind": "skill", "name": "alpha:tdd", '
+                    '"source": "user", "project": "", "x": %s}\n' % nested(depth), encoding="utf-8")
+                (self.fx.state / "feedback.jsonl").write_text(
+                    '{"ts": "2026-12-01T00:00:00Z", "skill": "alpha:review", "verdict": "wrong", "note": %s}\n'
+                    % nested(depth), encoding="utf-8")
+                (self.fx.home / ".claude.json").write_text(
+                    '{"skillUsage": {"alpha:review": {"usageCount": 3, "lastUsedAt": 1}}, "x": %s}' % nested(depth),
+                    encoding="utf-8")
+                st = json.loads(self.ok("usage", "--json", "--no-record"))
+                self.assertEqual(st["parse_health"]["bad_lines"], 1)
+                self.assertEqual(st["ledger"]["skipped_lines"], 1)
+                self.assertEqual(st["counters"]["status"], "unreadable")
+                self.assertEqual([r["id"] for r in st["items"] if r["uses"]], ["alpha:review"])
+                for argv in (("usage", "--no-record"), ("report", "--no-record"), ("feedback", "list"),
+                             ("feedback", "list", "--json"), ("feedback", "summary")):
+                    self.ok(*argv)
+
 
 class PersistenceNoteTests(unittest.TestCase):
     """feedback add, usage (when it records) and report --save say on stderr when what they wrote may not
