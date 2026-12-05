@@ -91,15 +91,18 @@ class GitProjectRootTests(unittest.TestCase):
         # Git prints the path as UTF-8. Text mode decoded it with the locale's code page: on Windows
         # (cp1252) 'José' became 'JosÃ©' and 'Ý' (C3 9D) crashed every command. A C locale with
         # Python's UTF-8 protections off does the same on Linux and macOS.
+        # Run from a subfolder: a mangled path fails the existence check and falls back to the current
+        # directory, which only equals the repo root when the run starts there.
         repo = self.git_init(self.base / "Ýmir" / "José app")
+        (repo / "sub").mkdir()
         env = dict(self.env)
         if os.name != "nt":
             env.update(LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
-        code, out, err = run_cli(self.flags + ["paths", "--json"], repo, env)
+        code, out, err = run_cli(self.flags + ["paths", "--json"], repo / "sub", env)
         self.assertEqual(code, 0, err[-2000:])
         root = json.loads(out)["project_root"]
         self.assertTrue(os.path.isdir(root), root)
-        self.assertTrue(os.path.samefile(root, str(repo)))
+        self.assertTrue(os.path.samefile(root, str(repo)), root)
 
     @unittest.skipUnless(GIT and os.name == "posix", "needs git and a shell script named git")
     def test_git_planted_in_the_current_directory_does_not_run(self):
@@ -117,6 +120,28 @@ class GitProjectRootTests(unittest.TestCase):
         self.assertFalse(marker.exists(), "the git planted in the current directory ran")
         self.assertTrue(os.path.samefile(json.loads(out)["project_root"], str(repo)))
 
+    @unittest.skipUnless(GIT and os.name == "posix", "needs git and a shell script named git")
+    def test_git_planted_where_a_relative_path_entry_points_does_not_run(self):
+        # PATH="bin:$PATH" is a common setup; in a cloned repo, bin/ is the repo's own
+        repo = self.git_init(self.base / "repo")
+        marker = self.base / "planted-git-ran"
+        for d in ("bin", "tools/bin", "bin2"):
+            planted = repo / d / "git"
+            planted.parent.mkdir(parents=True)
+            planted.write_text("#!/bin/sh\necho ran > '%s'\necho /\n" % marker)
+            planted.chmod(0o755)
+        (repo / "sub").mkdir()
+        for entries in (["bin"], ["tools/bin"], ["./bin2"], ["../bin"]):
+            with self.subTest(path=entries):
+                if marker.exists():
+                    marker.unlink()
+                env = dict(self.env, PATH=os.pathsep.join(entries + [self.env.get("PATH", "")]))
+                cwd = repo / "sub" if entries == ["../bin"] else repo
+                code, out, err = run_cli(self.flags + ["paths", "--json"], cwd, env)
+                self.assertEqual(code, 0, err[-2000:])
+                self.assertFalse(marker.exists(), "the git planted at %s ran" % entries[0])
+                self.assertTrue(os.path.samefile(json.loads(out)["project_root"], str(repo)))
+
     def test_find_git_ignores_the_current_directory_and_relative_path_entries(self):
         name = "git.exe" if os.name == "nt" else "git"
         cwd, bindir = self.base / "cwd", self.base / "bin"
@@ -125,11 +150,17 @@ class GitProjectRootTests(unittest.TestCase):
             exe = d / name
             exe.write_bytes(b"")
             exe.chmod(0o755)
-        found = sm.find_git(path=os.pathsep.join([".", "", "rel", str(cwd), str(bindir)]), cwd=str(cwd))
+        old = os.getcwd()
+        os.chdir(str(cwd))  # where the relative entries point, as when the CLI runs in a cloned repo
+        try:
+            found = sm.find_git(path=os.pathsep.join([".", "", "rel", str(cwd), str(bindir)]), cwd=str(cwd))
+            missing = sm.find_git(path=os.pathsep.join([".", "rel", str(cwd)]), cwd=str(cwd))
+        finally:
+            os.chdir(old)
         self.assertIsNotNone(found)
         self.assertTrue(os.path.isabs(found), found)
         self.assertTrue(os.path.samefile(found, str(bindir / name)))
-        self.assertIsNone(sm.find_git(path=os.pathsep.join([".", "rel", str(cwd)]), cwd=str(cwd)))
+        self.assertIsNone(missing)
 
     @unittest.skipUnless(GIT, "git is not installed")
     def test_git_runs_by_its_full_path(self):
@@ -594,7 +625,8 @@ class DefaultPathTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sm.Path, "is_file", is_file), \
                 mock.patch.object(sm.Path, "home", return_value=self.base / "home"):
-            self.assertEqual(sm.resolve_state_dir(None, self.base / "claude")[1], "registry checkout")
+            with mock.patch.object(sm, "os", _OsNamed("posix")):  # the real os module says nt on Windows
+                self.assertEqual(sm.resolve_state_dir(None, self.base / "claude")[1], "registry checkout")
             with mock.patch.object(sm, "os", _OsNamed("nt")):
                 self.assertEqual(sm.resolve_state_dir(None, self.base / "claude"),
                                  (self.base / "claude" / "skill-master", "default"))
