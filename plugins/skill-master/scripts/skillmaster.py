@@ -94,19 +94,24 @@ def parse_ts(s):
 UTF8_BOM = b"\xef\xbb\xbf"
 
 
-def read_json_text(path, bom="utf8"):
-    """Decode a JSON file the way Claude Code reads it, or None if it cannot be read.
+def decode_json_bytes(raw, bom="utf8"):
+    """Decode JSON file bytes the way Claude Code does; None if `bom` says a BOM makes them unreadable.
     bom="utf8": drop a leading UTF-8 BOM (plugin.json, manifests).
     bom="settings": also read UTF-16LE behind its BOM (settings saved by Windows PowerShell 5.1).
-    bom="none": a BOM makes the file unreadable, as Claude Code treats a plugin's hooks and MCP files."""
+    bom="none": a BOM makes the file unreadable, as Claude Code treats a plugin's hooks and MCP files.
+    Raises ValueError (UnicodeDecodeError) on bytes that do not decode."""
+    if raw.startswith(UTF8_BOM):
+        return None if bom == "none" else raw[3:].decode("utf-8")
+    if bom == "settings" and raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le")
+    return raw.decode("utf-8")
+
+
+def read_json_text(path, bom="utf8"):
+    """The decoded text of a JSON file (see decode_json_bytes), or None if it cannot be read."""
     try:
         with open(path, "rb") as fh:
-            raw = fh.read()
-        if raw.startswith(UTF8_BOM):
-            return None if bom == "none" else raw[3:].decode("utf-8")
-        if bom == "settings" and raw.startswith(b"\xff\xfe"):
-            return raw[2:].decode("utf-16-le")
-        return raw.decode("utf-8")
+            return decode_json_bytes(fh.read(), bom)
     except (OSError, ValueError):
         return None
 
@@ -204,6 +209,14 @@ def atomic_write(path, text):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+        if os.name == "posix":  # mkstemp makes the file 0600: keep the target's mode, or the umask default
+            try:
+                mode = os.stat(str(path)).st_mode & 0o777
+            except OSError:
+                umask = os.umask(0o022)
+                os.umask(umask)
+                mode = 0o666 & ~umask
+            os.chmod(tmp, mode)
         os.replace(tmp, str(path))
     except BaseException:
         try:
@@ -1643,43 +1656,77 @@ def _in_git_worktree(path):
     return any((d / ".git").exists() for d in [path] + list(path.parents))
 
 
+def _read_bytes(path):
+    """A file's bytes, or None if it does not exist; die() if it cannot be read."""
+    try:
+        with open(str(path), "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        die("cannot read %s: %s" % (path, e))
+
+
+def _json_indent(text):
+    """The indent unit of pretty-printed JSON (its first indented line), or 2 when it has none."""
+    m = re.search(r"^([ \t]+)\S", text, re.M)
+    ws = m.group(1) if m else ""
+    return ws if ws and len(set(ws)) == 1 else 2
+
+
+def _diff_lines(text):
+    return (text if not text or text.endswith("\n") else text + "\n").splitlines(True)
+
+
 def cmd_project_disable(ctx, a):
     proj = Path(a.project_dir).expanduser().resolve() if a.project_dir else ctx.project_root
     for k in a.plugins:
         if not _PLUGIN_KEY_RE.match(k):
             die("bad plugin key %r: use <name>@<origin>, e.g. twilio-developer-kit@synced" % k)
     target = _project_settings_file(ctx, proj)
-    if target.exists():
+    raw = _read_bytes(target)
+    if raw is not None:
         # parse and diff the same text: Claude Code also reads settings saved with a BOM
-        before = read_json_text(target, bom="settings")
         try:
-            data = json.loads(before) if before is not None else None
+            before = decode_json_bytes(raw, bom="settings").replace("\r\n", "\n")
+            data = json.loads(before)
         except ValueError:
             data = None
         if not isinstance(data, dict):
             die("%s is not a JSON object; refusing to edit it" % target)
-        before = before.replace("\r\n", "\n")
     else:
         data, before = {}, ""
     ep = data.get("enabledPlugins")
     if ep is None:
-        ep = data["enabledPlugins"] = {}
+        ep = {}
     if not isinstance(ep, dict):
         die("enabledPlugins in %s is not an object; refusing to edit it" % target)
+    changed = False
     for k in a.plugins:
-        if a.revert:
-            ep.pop(k, None)
-        else:
+        if a.revert and k in ep:
+            del ep[k]
+            changed = True
+        elif not a.revert and ep.get(k) is not False:
             ep[k] = False
-    if not ep:
+            changed = True
+    if not changed:  # write nothing, not even a reformatted copy
+        print("no change: %s already %s in %s" % (", ".join(a.plugins), "unset" if a.revert else "off", target))
+        return 0
+    if ep:
+        data["enabledPlugins"] = ep
+    else:
         data.pop("enabledPlugins", None)
-    after = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    diff = "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
+    # keep the file's indent, key order and final newline, so the diff shows only the keys that changed
+    after = json.dumps(data, indent=_json_indent(before), ensure_ascii=False)
+    after += "\n" if before.endswith("\n") or not before else ""
+    diff = "".join(difflib.unified_diff(_diff_lines(before), _diff_lines(after),
                                         str(target) + " (before)", str(target) + " (after)"))
     print(diff or "no change")
     if not diff:
         return 0
     if a.apply:
+        if _read_bytes(target) != raw:
+            die("%s changed while this ran; nothing written. Run it again." % target)
         atomic_write(target, after)
         if _in_git_worktree(proj):
             print("written: %s  (commit it so every environment, cloud included, picks it up)" % target)

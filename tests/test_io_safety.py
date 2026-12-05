@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -319,6 +320,78 @@ class ProjectDisableScopeTests(unittest.TestCase):
         code, out, err = self.project_disable(proj, "y@synced", "--apply")
         self.assertEqual(code, 0, err)
         self.assertIn("commit it", out)
+
+
+class ProjectDisableWriteTests(unittest.TestCase):
+    """project-disable changes only the enabledPlugins keys it was asked to, and nothing on a no-op."""
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.settings = self.fx.project / ".claude" / "settings.json"
+
+    def tearDown(self):
+        self.fx.cleanup()
+
+    @unittest.skipUnless(os.name == "posix", "file modes are POSIX")
+    def test_keeps_the_file_mode(self):
+        self.settings.chmod(0o664)
+        code, out = self.fx.run("project-disable", "gamma@synced", "--apply")
+        self.assertIn("written", out)
+        self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o664)
+
+    @unittest.skipUnless(os.name == "posix", "file modes are POSIX")
+    def test_a_new_file_gets_the_umask_default_mode(self):
+        self.settings.unlink()
+        old = os.umask(0o022)
+        try:
+            self.fx.run("project-disable", "gamma@synced", "--apply")
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o644)
+
+    def test_keeps_indentation_key_order_and_final_newline(self):
+        for indent, end in ((4, "\n"), ("\t", "\n"), (2, "")):
+            data = {"model": "opus", "enabledPlugins": {"beta@synced": False}, "permissions": {"allow": ["Bash(ls)"]}}
+            self.settings.write_text(json.dumps(data, indent=indent) + end, encoding="utf-8")
+            code, out = self.fx.run("project-disable", "gamma@synced", "--apply")
+            data["enabledPlugins"]["gamma@synced"] = False
+            self.assertEqual(self.settings.read_text(encoding="utf-8"), json.dumps(data, indent=indent) + end, repr(indent))
+            changed = [x for x in out.splitlines() if x.startswith(("+", "-")) and not x.startswith(("+++", "---"))]
+            self.assertTrue(changed and all("@synced" in x for x in changed), changed)
+
+    def test_diff_of_a_file_without_a_final_newline_keeps_lines_apart(self):
+        self.settings.write_text('{"enabledPlugins": {"beta@synced": false}}', encoding="utf-8")
+        code, out = self.fx.run("project-disable", "gamma@synced")
+        self.assertIn('-{"enabledPlugins": {"beta@synced": false}}\n+{\n', out)
+
+    def test_no_op_writes_nothing(self):
+        # --revert of a key that is not set, with no settings file: nothing is created
+        shutil.rmtree(str(self.fx.project / ".claude"))
+        code, out = self.fx.run("project-disable", "gamma@synced", "--revert", "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("no change", out)
+        self.assertFalse((self.fx.project / ".claude").exists())
+        # a key that is already off, in a file json.dumps would format differently: left byte for byte
+        raw = b'{\n    "enabledPlugins": {"gamma@synced": false},\n    "model": "opus"\n}\n'
+        self.settings.parent.mkdir()
+        self.settings.write_bytes(raw)
+        for argv in (["gamma@synced", "--apply"], ["other@synced", "--revert", "--apply"]):
+            code, out = self.fx.run("project-disable", *argv)
+            self.assertIn("no change", out)
+            self.assertEqual(self.settings.read_bytes(), raw, argv)
+
+    def test_a_concurrent_edit_is_not_overwritten(self):
+        concurrent = {"enabledPlugins": {"beta@synced": False, "other@synced": False}}
+        real_diff = sm.difflib.unified_diff
+
+        def diff_while_someone_else_writes(*a, **k):  # runs after the read and before the write
+            self.settings.write_text(json.dumps(concurrent), encoding="utf-8")
+            return real_diff(*a, **k)
+
+        with mock.patch.object(sm.difflib, "unified_diff", diff_while_someone_else_writes):
+            with self.assertRaises(SystemExit):
+                self.fx.run("project-disable", "gamma@synced", "--apply")
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), concurrent)
 
 
 if __name__ == "__main__":
