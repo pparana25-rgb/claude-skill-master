@@ -501,5 +501,20 @@ class FrontmatterTests(Home):
         self.assertIn("demo:nofm", self.search("fastapi", "rate", "limiter"))
 
 
+class LinkIssueTests(Home):
+    def test_markdown_links_inside_code_are_examples(self):
+        # A link in a fenced block or an inline code span is example text, not a reference. A
+        # ${CLAUDE_PLUGIN_ROOT} path in a code block is the command a skill runs, so it is still checked.
+        root = self.skills_dir("demo", skills=())
+        w(root / "skills" / "notes" / "SKILL.md", (
+            "---\ndescription: Notes\n---\nSee [real](missing-real.md) and [ok](SKILL.md).\n\n"
+            "```markdown\nRelated: [auth](auth-flow.md), [rate](../api/rate-limiting.md)\n```\n\n"
+            "~~~~\n[x](tilde.md)\n```\n[y](still-in-code.md)\n~~~~\n\n"
+            "Cite as `[Main.qml:42](../../src/ui/Main.qml#L42)` or ``[a](b`c.md)`` in reviews.\n\n"
+            "```bash\npython3 ${CLAUDE_PLUGIN_ROOT}/scripts/missing.py\n```\n[after](after-fence.md)\n"))
+        missing = [i for i in self.items()["demo:notes"]["issues"] if i.startswith("missing-files")]
+        self.assertEqual(missing, ["missing-files: after-fence.md, missing-real.md, scripts/missing.py"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -612,6 +612,23 @@ def _md_files(path):
 
 _LINK_RE = re.compile(r"\]\((?!https?:|mailto:|#|/)([^)\s]+\.[A-Za-z0-9]{1,6})(?:#[^)]*)?\)")
 _VAR_PATH_RE = re.compile(r"\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/([\w./-]+\.[A-Za-z0-9]{1,6})")
+_FENCE_RE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")
+_CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+
+
+def _prose(body):
+    """`body` without fenced code blocks and inline code spans, where a markdown link is example text."""
+    out, fence = [], None
+    for line in body.splitlines(True):
+        m = _FENCE_RE.match(line)
+        if fence is None:
+            if m:
+                fence = m.group(1)
+            else:
+                out.append(line)
+        elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not line[m.end():].strip():
+            fence = None
+    return _CODE_SPAN_RE.sub(" ", "".join(out))
 
 
 def _issues(path, body, desc, plugin_root):
@@ -628,7 +645,7 @@ def _issues(path, body, desc, plugin_root):
         base = plugin_root if (var == "CLAUDE_PLUGIN_ROOT" and plugin_root) else path.parent
         if not (base / rel).exists():
             missing.append(rel)
-    for rel in _LINK_RE.findall(body):
+    for rel in _LINK_RE.findall(_prose(body)):
         if "$" in rel or "{" in rel:
             continue
         if not (path.parent / rel).exists():
