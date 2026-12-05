@@ -82,75 +82,199 @@ SECRET_RE = re.compile(  # token formats with a known prefix
 )
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN[A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*")  # drops the rest
 # A variable or command substitution names where a secret comes from and is no literal: $TOKEN, ${TOKEN},
-# $env:TOKEN, $(cat file), %TOKEN%, bare or in double quotes, before a space, a closing bracket or ,;`&|. In single
-# quotes (sh and PowerShell expand nothing there; Kubernetes and make expand $(VAR)) and before a sentence's '.', ':'
-# or '?', only a clear name is one: ${TOKEN}, $(...), $env:TOKEN, %TOKEN% or an ALL-CAPS $TOKEN, so '$uperS3cret9'
-# and $Summer2024! stay literals. A default (${TOKEN:-x}) may hold the secret itself, and so may a substitution that
-# echoes, prints, hashes or decodes a literal ($(echo pw | base64), $(openssl passwd pw), $(base64 -d <<< ...)):
-# neither is a reference. A substitution with a variable in it ($(echo "$PW" | base64)) is.
-_SUBST = (r"\((?![ \t]{0,3}(?i:echo|printf|write-output|write-host)\b[^()\n$]{0,200}\))"
-          r"(?![^()\n$]{0,200}?(?:<<<|(?i:passwd)\b)[^()\n$]{0,200}\))[^()\n]{0,200}\)")
-_VAR_REF = r"(?:\$(?:\{[A-Za-z_]\w{0,63}\}|env:[A-Za-z_]\w{0,63}|[A-Za-z_]\w{0,63}|" + _SUBST + r")|%[A-Za-z_]\w{0,63}%)"
+# $env:TOKEN, $(cat file), %TOKEN%, PHP's $cfg['token'] and $req->token, bare or in double quotes, before a space,
+# a closing bracket or ,;`&|. In single quotes (sh and PowerShell expand nothing there; Kubernetes and make expand
+# $(VAR)), after a backslash (\$TOKEN, left for an inner shell) and before a sentence's '.', ':' or '?', only a
+# clear name is one: ${TOKEN}, $(...), $env:TOKEN, %TOKEN% or an ALL-CAPS $TOKEN, so '$uperS3cret9' and
+# $Summer2024! stay literals. A default (${TOKEN:-x}) may hold the secret itself, and so may a substitution that
+# prints, hashes or decodes a literal ($(echo pw | base64), $(openssl passwd pw), $(base64 -d <<< ...), $(perl -e
+# 'print "pw"')): neither is a reference. A printing substitution whose arguments are variables alone is one
+# ($(echo "$PW" | base64), $(echo -n "$USER:$PASS" | base64)). Backticks mark code in Markdown too, so a backtick
+# substitution is a reference only when it runs a command that reads the secret from somewhere (`cat file`, `pass
+# show db`, `aws ...`) or prints variables alone.
+_PRINTER = r"(?:(?:/usr)?/bin/|command[ \t]{1,3}|builtin[ \t]{1,3})?(?i:echo|printf|print|write-output|write-host|yes)\b"
+_VARS_WORD = r"\\?\"?(?:\$(?:\{[A-Za-z_]\w{0,63}\}|(?:env:)?[A-Za-z_]\w{0,63})[:@/_.,-]?){1,4}\\?\"?"
+_PRINTS_VARS = (r"(?:[ \t]{1,3}-[A-Za-z]{1,4}){0,4}(?:[ \t]{1,3}[\"']?(?:%s[:@/_.,\\n-]{0,3}){1,4}[\"']?)?(?:[ \t]{1,3}"
+                + _VARS_WORD + r"){1,3}[ \t]{0,3}(?:[|)`;&]|\Z)")
+_INLINE_SCRIPT = (r"(?i:(?:perl|ruby|python[0-9.]{0,4}|node|php)[ \t]{1,3}-[A-Za-z]{0,3}[ecrp]\b|g?awk[ \t]{1,3}[\"']?BEGIN"
+                  r"|jq[ \t]{1,3}-[A-Za-z]{0,3}n\b)")
+# openssl passwd, mkpasswd or htpasswd with arguments (they hash a literal): the command word, not a file, a field
+# or an option value named ...passwd (cat ~/.vnc/passwd, jq .passwd, -field=passwd), nor getent passwd
+_HASHER = r"(?<![\w./=~{-])(?<!getent )(?i:(?:mk|ht)?passwd)(?=[ \t])"
+# The closing parenthesis is looked for once, before the checks that would each look for it again: a run of
+# unclosed $( costs one scan each.
+_SUBST = (r"\((?=[^()\n]{0,200}\))(?![ \t]{0,3}" + _PRINTER + r"(?!" + _PRINTS_VARS + r"))"
+          r"(?![ \t]{0,3}" + _INLINE_SCRIPT + r")"
+          r"(?!(?=[^()\n$]{0,200}\))[^()\n$]{0,200}?(?:<<|" + _HASHER + r"))[^()\n]{0,200}\)")
+# A $(...) taken whole as a value: one level of parentheses may sit inside it ($(echo $(printf pw)), which the
+# reference check above does not follow, so such a substitution is always a value)
+_SUBST_WHOLE = r"\$\((?:[^()\n]|\([^()\n]{0,200}\)){1,200}\)"
+_QUOTED_SUBST = r"\\?\"" + _SUBST_WHOLE + r"\\?\""  # in double quotes, with the quotes it holds: "$(echo "pw")"
+_BT_READER = (r"(?i:cat|pass|gopass|vault|op|bw|aws|gcloud|az|kubectl|oc|security|secret-tool|keyring|doppler|sops|jq|yq"
+              r"|head|tail|sed|grep|cut|tr|git|gh|id|whoami|uuidgen|curl|wget|Get-Content|openssl[ \t]{1,3}rand)")
+_BT_SUBST = (r"`[ \t]{0,3}(?:" + _BT_READER + r"[ \t]{1,3}(?![^`\n$]{0,200}?<<)|" + _PRINTER + r"(?=" + _PRINTS_VARS
+             + r"))[^`\n]{1,200}`")
+_PHP_MEMBER = r"(?:->\w{1,63}|\[[\"']?[\w.-]{1,63}[\"']?\]){1,4}"
+_VAR_REF = (r"(?:\$(?:\{[A-Za-z_]\w{0,63}\}|env:[A-Za-z_]\w{0,63}|[A-Za-z_]\w{0,63}(?:" + _PHP_MEMBER + r")?|" + _SUBST
+            + r")|%[A-Za-z_]\w{0,63}%|" + _BT_SUBST + r")")
 _VAR_NAMED = (r"(?:\$(?:\{[A-Za-z_]\w{0,63}\}|env:[A-Za-z_]\w{0,63}|(?-i:[A-Z_][A-Z0-9_]{0,63})(?!\w)|" + _SUBST
-              + r")|%[A-Za-z_]\w{0,63}%)")
+              + r")|%[A-Za-z_]\w{0,63}%|" + _BT_SUBST + r")")
 _VAR_END = r"(?![^\s\])},;`&|])"
 _VAR_VALUE = (r"(?:(?:\\?\")?" + _VAR_REF + r"(?:\\?\")?" + _VAR_END
-              + r"|(?:\\?[\"'])?" + _VAR_NAMED + r"(?:\\?[\"'])?(?:" + _VAR_END + r"|[.:?](?!\S)))")
+              + r"|(?:\\?[\"']|\\)?" + _VAR_NAMED + r"(?:\\?[\"'])?(?:" + _VAR_END + r"|[.:?](?!\S)))")
 # In .mcp.json args Claude Code expands ${VAR} only, and runs no shell (cmd /c expands %VAR%): a bare $word is a literal
 _MCP_VAR = r"(?:\$\{[A-Za-z_]\w{0,63}\}|%[A-Za-z_]\w{0,63}%)"
+# A placeholder, not a secret: <pw>, a choice list ({basic,oauth}), a template field ({{ db_password }}, {token};
+# letters, '_' and '.' only) or a bracketed word that names what goes there ([token], [your-api-key], [redacted]),
+# bare, in quotes or backticks ('<pw>'), also before a sentence's '.', ':' or '?'
+_PLACEHOLDER_WORD = (r"(?i:tokens?|keys?|passwords?|passwd|passphrase|secrets?|credentials?|creds|redacted|hidden|masked"
+                     r"|removed|omitted|pw|pass|pat|jwt|value|string|here)")
+_PLACEHOLDER_ANY = (r"(?:<[A-Za-z][\w .:-]{0,39}>|\{[\w.-]{1,30}(?:[,|][\w.-]{1,30}){1,20}\}"
+                    r"|\{\{-?[ \t]{0,2}[A-Za-z_][A-Za-z_.]{0,58}[ \t]{0,2}-?\}\}|\{[A-Za-z_][A-Za-z_.]{0,39}\}"
+                    r"|\[(?:[A-Za-z]{1,20}[ _.-]){0,3}" + _PLACEHOLDER_WORD + r"(?:[ _.-][A-Za-z]{1,20}){0,2}\])")
+# An ALL-CAPS word that names what goes there, as argparse prints a flag's value: TOKEN, PASSWORD, YOUR_API_KEY,
+# USER:PASS, the glued APIKEY, AUTHTOKEN or STOREPASS of --apikey, --authtoken and -storepass, FILE, PATH
+# (CORRECTHORSEBATTERY and HUNTERKEY name nothing, so they are values)
+_CAPS_PLACEHOLDER = (r"(?-i:(?:[A-Z][A-Z0-9]{0,20}_){0,3}(?:PASSWORD|PASSWD|PASSPHRASE|PASS|PWD|PW|TOKEN|KEY|SECRET|AUTH"
+                     r"|CREDENTIALS?|CREDS?|USER(?:NAME)?|NAME|VALUE|STRING|TEXT|APIKEY|ACCESSKEY|SECRETKEY|ACCOUNTKEY"
+                     r"|AUTHTOKEN|(?:SRC|DEST)?STOREPASS|KEYPASS|REQUIREPASS|MASTERAUTH|PASSIN|PASSOUT|BEARER|PAT|JWT|SAS"
+                     r"|FILE|PATH|KEYFILE|HASH)(?:_[A-Z][A-Z0-9]{0,20}){0,3})")
+_PLACEHOLDER_END = r"(?:(?![^\s\])|,`\"'])|(?=[.:?](?!\S)))"
+_QUOTED_PLACEHOLDER = r"\\?[\"'`]" + _PLACEHOLDER_ANY + r"\\?[\"'`]" + _VAR_END
 # a URL's user may be empty, as in redis://:password@host
 _URL_PASSWORD_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@]{0,64}:)([^\s/@]{1,128})(?=@)")
-# An Authorization header's credential: after its scheme word (Bearer, Basic, Bot, Splunk, Api-Key, ...) when a
-# credential of 6+ characters or a $(...) follows it, else the whole value; also in a JSON-escaped string. A
-# scheme word alone (prose: "Bearer token.") and a variable are no credential; a $(...) value is taken whole.
-_AUTH_HEADER_RE = re.compile(r"(?i)(\bauthorization\\?[\"']?[ \t]{0,3}[:=][ \t]{0,3}\\?[\"']?"
-                             r"(?:[A-Za-z][A-Za-z-]{1,30}[ \t]{1,3}(?=\$\(|[^\s\"'\\]{6}))?)"
-                             r"(?!(?:bearer|basic|token|digest)(?=[\s\"'=\\]|[.,;)\]}]{1,3}(?:[\s\"'`]|\Z)|\Z)|" + _VAR_VALUE + r")"
-                             r"(\$\([^()\n]{1,200}\)|[^\s\"'\\]{6,})")
-_BEARER_RE = re.compile(r"(?i)(\bbearer[ \t]{1,3})([A-Za-z0-9._~+/-]{16,}=*)")
+# An Authorization header's credential, wherever the header is set: `Authorization: ...`, a JSON or dict entry
+# (also JSON-escaped), a call ('Authorization', '...'), a subscript (['Authorization'] = '...'), a JS template
+# literal, or with shell-escaped spaces. After a scheme word the credential is what follows: after a known scheme
+# (Bearer, Basic, Token, Bot ...) 6+ characters, a $(...) or a backtick substitution; after any other word only what
+# looks like a credential (a digit or one of _~+/= in it), so prose (Authorization: All requests need ...) keeps its
+# words. With no scheme, the whole value of 6+ characters. The credential may be quoted on its own or joined on
+# ("Bearer " + "..."), and runs on over a backslash inside it (JSON's \/ and \u002B). A scheme word alone (prose:
+# "Bearer token.", the `Authorization: Bearer` header), a variable or placeholder (also after a scheme word) and a
+# name="..." parameter (OAuth, Digest) are no credential; a substitution that is no reference is taken whole (a
+# backtick one only after a scheme word: right after the separator a backtick opens a template literal or a code span).
+_CRED = r"(?:[^\s\"'`\\]|\\(?![\s\"'`]|\Z))"
+_AUTH_SCHEME = (r"(?:bearer|basic|token|digest|bot|negotiate|ntlm|api-?key|splunk|ssws|hawk|dpop|jwt|oauth|genie-?key"
+                r"|sharedkey|sharedaccesssignature|aws4-hmac-sha256|private-?token|sso-key)")
+_ESC_SP = r"(?:\\?[ \t]){1,3}"
+_AUTH_SEP = (r"(?:\\?[\"']?[ \t]{0,3}[:=](?:\\?[ \t]){0,3}\\?[\"'`]?|\\?[\"'],[ \t]{0,3}\\?[\"'`]"
+             r"|\\?[\"']\][ \t]{0,3}=[ \t]{0,3}\\?[\"'`]?)")
+_AUTH_JOIN = r"(?:\\?[\"'][ \t]{0,3}[+.][ \t]{0,3}\\?[\"']|[\"'](?![\s+.,;:)\]}%]))?"
+_CRED_AHEAD = r"(?=\$\(|`|" + _CRED + r"{6})"
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\bauthorization" + _AUTH_SEP + r"(?:(?:" + _AUTH_SCHEME + r"(?:" + _ESC_SP + _AUTH_JOIN + r"|=)" + _CRED_AHEAD
+    + r"|[A-Za-z][A-Za-z0-9-]{1,30}" + _ESC_SP + _AUTH_JOIN + _CRED_AHEAD + r"(?=[$`]|" + _CRED
+    + r"{0,40}?[0-9_~+/=]))(?P<scheme>))?)"
+    + r"(?!" + _AUTH_SCHEME + r"(?=[\s\"'=\\`*]|[.,;)\]}]{1,3}(?:[\s\"'`*]|\Z)|\Z)"
+    + r"|(?:[A-Za-z][A-Za-z-]{1,30}[ \t]{1,3})?(?:" + _VAR_VALUE + r"|(?:" + _PLACEHOLDER_ANY + r"|" + _CAPS_PLACEHOLDER
+    + r")" + _PLACEHOLDER_END + r")|[A-Za-z_]{1,30}=\\?[\"'])"
+    + r"(" + _SUBST_WHOLE + r"|(?(scheme)`[^`\n]{1,200}`|(?!))|" + _CRED + r"{6,})")
+_BEARER_RE = re.compile(r"(?i)(\bbearer[ \t]{1,3})(?!" + _CAPS_PLACEHOLDER + _PLACEHOLDER_END + r")([A-Za-z0-9._~+/-]{16,}=*)")
+# name:password in a literal that is base64-encoded for a Basic header: btoa('admin:pw'), GetBytes("admin:pw")
+_B64_PAIR_RE = re.compile(r"(?i)(\b(?:GetBytes|btoa|b64encode|base64_encode|encodeToString)\([ \t]{0,3}(?:b|\[\]byte\()?"
+                          r"[\"'`][^\s:\"'`]{1,64}:)(?!" + _VAR_VALUE + r"|" + _PLACEHOLDER_ANY + _PLACEHOLDER_END
+                          + r")([^\"'`\n]{1,200})(?=[\"'`])")
 # A secret's value: a quoted one whole, spaces and all (a passphrase), however short, also between the escaped
-# quotes of a JSON string (\"...\"); an unquoted one, a run of at least 4 characters, which may open with a quote
-# or a Markdown backtick and runs on over shell-escaped spaces (correct\ horse). The quoted forms are bounded, so
-# a quote left open costs a bounded scan from each match start; an unclosed or overlong quoted value loses its
-# first word, as an unquoted one would. A quote escaped inside the value does not end it: \" and PowerShell's `"
-# when a word and a closing quote follow at once (a backslash that ends the value, as PowerShell and cmd read it,
-# leaves the next argument alone), '' and sh's '\'' and '"'"'. A $(...) that is no variable reference (see
-# _VAR_REF) is taken whole.
-_DQ_VALUE = r"\"[^\"\n]{1,200}\"(?:(?<=[\\`]\")[^\s\"\\`]{0,200}[\\`]?\"){0,3}"
+# quotes of a JSON string (\"...\"), after a string prefix (b'...', r"...", C#'s @"...") and in bash's $'...' and
+# $"..."; an unquoted one, a run of at least 4 characters, which may open with a quote or a Markdown backtick and
+# runs on over shell-escaped spaces (correct\ horse). The quoted forms are bounded, so a quote left open costs a
+# bounded scan from each match start; an unclosed or overlong quoted value loses its first word, as an unquoted
+# one would. A quote escaped inside the value does not end it: \" and PowerShell's `" when the value goes on at
+# once or, after a space, with a word (a backslash that ends the value, as PowerShell and cmd read "C:\dir\", is
+# followed by a space and then a flag, a key, a quote or an operator, which are left alone), a doubled "" (PowerShell,
+# C#, CSV), '' and sh's '\'' and '"'"'. A $(...) or a backtick span that is no variable reference (see _VAR_REF)
+# is taken whole (see _SUBST_WHOLE and _QUOTED_SUBST). A word glued to a quoted string by '=' or '(' goes with it
+# (str="...", SecretStr("..."), []byte("...")), unless that quote closes a string the value sits in: a space
+# follows it (-H "X-API-Key: abc=" -H "Accept: ...") or a separator and the next string's quote do
+# (["password=abc=","next"]). A scheme word before a credential goes with it too
+# (token: Bearer <credential>). A value that starts with [redacted] has been through here: it ends there, so that
+# redacting twice changes nothing (not the bracket that closes after it, nor a word the first pass kept).
+_ESCAPED_QUOTE = r"(?<=(?<![\\`])[\\`]\")"  # the quote just passed was escaped (\" or `"), not a quote after \\
+_NEXT_WORD = r"[ \t]{1,3}[A-Za-z0-9](?![\w.-]{0,40}[=:])"  # a word that is no key (host="..."), flag or quote
+_QUOTE_GOES_ON = r"(?=[^\s\"]|" + _NEXT_WORD + r")"  # after an escaped quote: the value goes on (see above)
+_DQ_VALUE = (r"\"[^\"\n]{1,200}\"(?:" + _ESCAPED_QUOTE + _QUOTE_GOES_ON + r"[^\"\n]{0,200}\"(?:" + _ESCAPED_QUOTE
+             + r"[^\"\n]{0,200}\"){0,7}|(?:\"[^\"\n]{0,200}\"){1,4})?")
 _SQ_VALUE = r"'(?:[^'\n]|''|'\\''|'\"'\"'){1,200}'"
-_SECRET_VALUE = (r"(" + _DQ_VALUE + r"|" + _SQ_VALUE + r"|\\\"[^\"\n]{1,200}\"|\$\([^()\n]{1,200}\)"
-                 r"|[\"'`]?(?:\\[ \t]|[^\s\"'`,;&]){4,})")
+_ANSI_C_VALUE = r"\$'(?:[^'\\\n]|\\.){1,200}'"
+_GLUED_VALUE = (r"(?:(?:new|await)[ \t]{1,3})?[A-Za-z_\[][\w.:<>\[\]]{0,60}[=(][ \t]{0,3}[bBrRuUfF]{0,2}(?![\"'](?:[ \t]|[,:][ \t]{0,3}[\"']))(?:"
+                + _DQ_VALUE + r"|" + _SQ_VALUE + r")")
+_VALUE_FORMS = (_ANSI_C_VALUE + r"|" + _QUOTED_SUBST + r"|(?:[bBrRuUfF]{1,2}|[$@]{1,2})?(?:" + _DQ_VALUE + r"|" + _SQ_VALUE + r")"
+                r"|\\\"[^\"\n]{1,200}\"|" + _SUBST_WHOLE + r"|`[^`\n]{1,200}`|" + _GLUED_VALUE
+                + r"|[\"'`]?(?:(?i:bearer|basic|bot|token)[ \t]{1,3}(?=" + _CRED + r"{0,40}?[0-9_~+/=]))?"
+                r"(?:\[redacted\]|(?:\\[ \t]|[^\s\"'`,;&]){4,})")
+# A type as a typed assignment names it (key: Type = value): one word with an optional generic or array suffix, or
+# a union of such. Only a type from the short list of string-like ones is taken for a type beyond doubt; after a
+# colon, any other word before ' = ' may be the secret itself (password: hunter2 = weak), so there the word, the
+# '=' and the value go together, and so does a known type glued to its '=' (token: str= ...; a base64 value's '='
+# pad is glued too, but is no known type).
+_TYPE_NAME = (r"(?:&(?:'[a-z_]{1,16}[ \t]{1,3})?(?:mut[ \t]{1,3})?)?[A-Za-z_][\w.]{0,40}(?:[\[<][\w.\[\]<>, |?&']{0,40}[\]>])?"
+              r"[?*!]?(?:\[\])?")
+_TYPE_UNION = _TYPE_NAME + r"(?:[ \t]{0,3}\|[ \t]{0,3}" + _TYPE_NAME + r"){0,3}"
+_KNOWN_TYPE = (r"(?-i:(?:&(?:'[a-z_]{1,16}[ \t]{1,3})?(?:mut[ \t]{1,3})?)?(?:(?:Optional|Final|ClassVar|Option|Secret)[\[<])?"
+               r"(?:str|string|String|bytes|Bytes|SecretStr|SecretBytes|SecureString|int|number|any|Any|unknown|char|boolean"
+               r"|bool)[\]>]?(?:\[\])?[?!]?(?:[ \t]{0,3}\|[ \t]{0,3}(?:None|null|undefined|str|string|bytes)){0,2})")
+_AFTER_COLON = r"(?:(?<=:)|(?<=:[ \t])|(?<=:[ \t]{2})|(?<=:[ \t]{3}))"
+_TYPED_WHOLE = (_AFTER_COLON + r"(?:" + _TYPE_UNION + r"[ \t]{1,3}=(?![=>~])[ \t]{0,3}|" + _KNOWN_TYPE + r"=[ \t]{1,3})(?:"
+                + _VALUE_FORMS + r")")
+_SECRET_VALUE = r"(" + _TYPED_WHOLE + r"|" + _VALUE_FORMS + r")"
 # `pass` and `pwd` only as the end of a longer name (DB_PASS, MYSQL_PWD, ;PWD=), after '&' or '?' (a form field or
 # query string), or as a quoted key with a quoted value ("pass": "...") or glued to its value ("pass=...", -F
 # "pwd=...", openssl's 'pass:...'), so PWD=/home/me, bypass=true, "tests: pass=10", {"pass": true} and 'pass':
 # return are kept. A flag's --password=<value> (a dash key, '=' and the value) is left to the flag rule below, which
 # knows its placeholders; a dash key in any other shape (-Password:x, '--password': 'x', --password = x) is not
-# a flag argument and stays here. A placeholder (<pw>, {a,b}) is no value.
-_PLACEHOLDER_ANY = r"(?:<[A-Za-z][\w .-]{0,39}>|\{[\w.-]{1,30}(?:[,|][\w.-]{1,30}){1,20}\})"
-_PLACEHOLDER_END = r"(?![^\s\])|,`\"'])"
+# a flag argument and stays here. A placeholder (<pw>, {a,b}, '<pw>') is no value.
 _KV_KEYS = (r"(?:password|passwd|passphrase|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key|account[_-]?key|auth"
             r"|credentials?)")
-# Between a key and its value: ':' or '=', also a typed assignment (db_password: SecretStr = ..., token: string = ...),
-# make's and Go's := and ?=, and => after a quoted key or before a quoted value (PHP, Perl, Ruby: 'password' => '...';
-# not an arrow function, token => token.trim()). After those a call (os.Getenv(...), env('X')) or None is no value.
-_TYPE_ANNOTATION = r"[A-Za-z_&][\w.&?<>\[\],| ]{0,40}?[ \t]{0,3}=(?![=>~])"
-_KV_SEP = (r"(?:\\?[\"'])?[ \t]{0,3}(?:(?::[ \t]{0,3}" + _TYPE_ANNOTATION + r"|[:?]=(?![=~])"
-           r"|(?:(?<=[\"'])|(?<=[\"'][ \t]))=>|=>(?=[ \t]{0,3}\\?[\"']))[ \t]{0,3}"
-           r"(?!(?:None|null|nil|undefined|true|false)\b|[A-Za-z_][\w.:]{0,60}\()"
-           r"|(?:=|:(?![ \t]{0,3}" + _TYPE_ANNOTATION + r"))[ \t]{0,3})")
+# Between a key and its value: ':' or '=', after a subscript too (config['password'] = ...); make's and Go's :=, ?=
+# and +=; => after a quoted key or before a quoted value (PHP, Perl, Ruby: 'password' => '...'; not an arrow
+# function, token => token.trim()); ?? or || before a quoted default (process.env.TOKEN ?? '...'); and a typed
+# assignment (db_password: SecretStr = "...", token?: string = '...', Go's var password string = "..."), whose
+# type stays when it is a known one (see _KNOWN_TYPE; with any other word the word goes too, see _TYPED_WHOLE).
+# After the forms other than ':' and '=' a call (os.Getenv(...), env('X'), []byte(os.Getenv("X"))), an
+# environment lookup (process.env.X) or None is no value, but a literal wrapped in a string type or decoded is
+# (SecretStr("..."), base64.b64decode("..."), atob('...')). After ':' and '=' a value that is exactly None, null,
+# nil, undefined, true or false is none either (def connect(password=None), "token": null), nor is a type that
+# stands alone (password: string;).
+_TYPE_ANNOTATION = _TYPE_UNION + r"[ \t]{1,3}=(?![=>~])"
+_KNOWN_ANNOTATION = _KNOWN_TYPE + r"[ \t]{1,3}=(?![=>~])"
+_NO_VALUE = r"(?:None|null|nil|undefined|true|false)(?![^\s\"'`,;)\]}])"
+_CALL = r"(?:(?:new|await)[ \t]{1,3})?(?:\[\]|[&*])?\$?[A-Za-z_][\w.:]{0,60}(?:->\w{1,40}){0,3}\("
+_WRAPPER = (r"(?:(?:new[ \t]{1,3})?(?:SecretStr|SecretBytes|SecureString|string|str|bytes|bytearray|\[\]byte|String::from"
+            r"|Buffer\.from|Some|(?:[\w.:]{0,40}[.:])?(?:(?:url_?safe_?)?b(?:ase)?64_?decode|atob|fromhex|unhexlify|hex2bin"
+            r"|FromBase64String|DecodeString))\([ \t]{0,3}[bBrRuUfF]{0,2}[\"'])")
+_LITERAL_NEXT = r"[ \t]{0,3}(?:[bBrRuUfF@$]{0,2}\\?[\"'`]|[0-9])"
+_CODE = _NO_VALUE + r"|(?!" + _WRAPPER + r")" + _CALL + r"|(?:process\.env|os\.environ|import\.meta\.env)\b"
+# after a plain ':' the line is kept whole when it is a typed assignment with no literal to hide: a known type
+# (the typed form has had its turn), any type before code, a placeholder or a variable, or a type alone
+_TYPED_KEPT = (r"(?:" + _KNOWN_ANNOTATION + r"|" + _TYPE_ANNOTATION + r"[ \t]{0,3}(?:" + _CODE + r"|" + _QUOTED_PLACEHOLDER
+               + r"|" + _PLACEHOLDER_ANY + _PLACEHOLDER_END + r"|" + _VAR_VALUE + r")|" + _TYPE_NAME + r"[ \t]{0,3}=[ \t]{0,3}"
+               + _NO_VALUE + r"|" + _KNOWN_TYPE + r"(?![^\s,;)\]}>]|[ \t]{0,3}=))")
+_KV_SEP = (r"(?:\\?[\"']\]?)?[ \t]{0,3}(?:(?:\??:[ \t]{0,3}" + _KNOWN_ANNOTATION
+           + r"|(?<=[ \t])(?:string|\[\]byte)[ \t]{1,3}=(?![=>~])(?=" + _LITERAL_NEXT + r")"
+           r"|[:?+]=(?![=~])|\)?[ \t]{0,3}(?:\?\?|\|\||(?<=[ \t)])or(?=[ \t]))(?=[ \t]{0,3}\\?[\"'`])"
+           r"|(?:(?<=[\"'])|(?<=[\"'][ \t]))=>|=>(?=[ \t]{0,3}\\?[\"']))[ \t]{0,3}(?!" + _CODE + r")"
+           r"|(?:=|:(?![ \t]{0,3}" + _TYPED_KEPT + r"))[ \t]{0,3}(?!" + _NO_VALUE + r"))")
 _DASH_KEY_AT = r"(?:(?<=[\s\"'(\[`]-)|(?<=[\s\"'(\[`]--)|(?<=\A-)|(?<=\A--))"
 _SECRET_KV_RE = re.compile(r"(?i)(?=[acpst])((?!" + _DASH_KEY_AT + _KV_KEYS + r"=\S)"
                            r"(?:" + _KV_KEYS + r"|(?<=[_;&?])(?:pass|pwd)"
                            r"|(?<=[\"'])(?:pass|pwd)(?=\\?[\"'][ \t]{0,3}[:=][ \t]{0,3}\\?[\"']|[:=][^\s\"'])"
-                           r")" + _KV_SEP + r")(?!" + _PLACEHOLDER_ANY + _PLACEHOLDER_END
+                           r")" + _KV_SEP + r")(?!" + _QUOTED_PLACEHOLDER + r"|" + _PLACEHOLDER_ANY + _PLACEHOLDER_END
                            + r"|" + _VAR_VALUE + r")" + _SECRET_VALUE)
+# A literal in a call whose first argument names a secret: an environment lookup's default (os.getenv("DB_PASSWORD",
+# "..."), env('DB_PASSWORD', '...'), ENV.fetch) or a setter's value (define('DB_PASSWORD', '...'), setItem('token',
+# '...'), headers.add("X-Api-Key", "...")). The name ends with the secret word, as a key does.
+_SECRET_NAME = (r"[\"'](?!-)[\w.-]{0,40}?(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key"
+                r"|account[_-]?key|private[_-]?key|auth|credentials?|_pass|_pwd|_key)(?:_?[0-9]{1,3})?[\"']")
+_CALL_KEY_RE = re.compile(r"(?i)((?:env|define|fetch|getordefault|setitem|setproperty|setdefault|(?<=\.)(?:get|set|put|add))"
+                          r"\([ \t]{0,3}" + _SECRET_NAME + r",[ \t]{0,3})(?!" + _QUOTED_PLACEHOLDER + r")("
+                          + _DQ_VALUE + r"|" + _SQ_VALUE + r")")
 # Secret forms with no key=value shape: a Kubernetes env entry (name: DB_PASSWORD, then value: ...; in YAML or
 # JSON; a name that ends with the secret word, as a key=value key does, so TOKEN_URL and PASSWORD_FILE are kept),
 # `aws configure set aws_secret_access_key <value>`, PowerShell's ConvertTo-SecureString "<literal>" (after its
 # -AsPlainText and -Force switches too, set with :$true or not, or after -String, each also after a backtick line
-# continuation) and a quoted literal piped into it, starting where a word does (after a space, ( = , ; { or [, so
-# that a run of '' is not scanned again from each quote in it). A PowerShell variable ($pw, $env:PW) is no literal,
-# nor is a path that Get-Content reads (Get-Content "C:\secure\pw.txt" | ConvertTo-SecureString).
+# continuation) and a quoted literal piped into it (see _ps_piped). A PowerShell variable ($pw, $env:PW), an
+# expression in parentheses and a $(...) that prints no literal are no literal ($(Write-Output pw) is one), nor is
+# a path that Get-Content reads (Get-Content "C:\secure\pw.txt" | ConvertTo-SecureString).
 _K8S_ENV_RE = re.compile(r"(?i)(\bname[\"']?:[ \t]{0,3}[\"']?[A-Za-z0-9_]{0,40}(?:password|passwd|passphrase|secret|token|api_?key"
                          r"|access_?key|secret_?key|_pass|_pwd)(?:_?[0-9]{1,3})?[\"']?[ \t]{0,3},?[ \t]{0,3}[\"']?value[\"']?:"
                          r"[ \t]{0,3})(?!" + _VAR_VALUE + r")" + _SECRET_VALUE)
@@ -159,24 +283,89 @@ _URL_QUERY_KEY_RE = re.compile(r"(?i)([?&](?:key|sig|signature)=)([^&\s#\"'`]{4,
 _AWS_SET_RE = re.compile(r"(?i)(\baws_(?:secret_access_key|session_token)[ \t]{1,3})(?!" + _VAR_VALUE + r")" + _SECRET_VALUE)
 _PS_SP = r"(?:[ \t]{1,3}(?:`\s{1,6})?)"  # a space, or a backtick line continuation
 _PS_SECURE_RE = re.compile(r"(?i)(\bConvertTo-SecureString(?:" + _PS_SP + r"-(?:AsPlainText|Force)(?::\$(?:true|false))?\b)"
-                           r"{0,2}" + _PS_SP + r"(?:-String" + _PS_SP + r")?(?![-$]))" + _SECRET_VALUE)
-_PS_PIPED_RE = re.compile(r"(?i)(?=[\"'])(?<![^\s(=,;{\[])()(?<!Get-Content )(?<!-Path )(?<!-LiteralPath )(?<!\bgc )(?<!\bcat )(?<!\btype )"
-                          r"(?![\"'](?:[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/]|~[\\/]))"
-                          r"(" + _DQ_VALUE + r"|" + _SQ_VALUE + r")(?=[ \t]{0,3}\|[ \t]{0,3}ConvertTo-SecureString\b)")
-_AUTH_TOKEN_RE = re.compile(r"(?i)(\bauth(?:entication)?[ _-]?token[ \t]{1,3})([A-Za-z0-9._-]{8,})")
+                           r"{0,2}" + _PS_SP + r"(?:-String" + _PS_SP + r")?(?!-|\(|\$(?!\([ \t]{0,3}" + _PRINTER
+                           + r"(?!" + _PRINTS_VARS + r"))|" + _VAR_VALUE + r"))" + _SECRET_VALUE)
+_PS_PIPE_RE = re.compile(r"(?i)(?<=[\"'])[ \t]{0,3}\|[ \t]{0,3}ConvertTo-SecureString\b")
+_PS_READ_RE = re.compile(r"(?i)(?:Get-Content|-Path|-LiteralPath|\bgc|\bcat|\btype) \Z")
+_PS_PATH_RE = re.compile(r"[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/]|~[\\/]")
+_PS_VAR_RE = re.compile(r"\$(?:\{[^{}\n]{1,64}\}|(?:[A-Za-z]{1,8}:)?[A-Za-z_]\w{0,63}|\([^()\n]{1,200}\))")
+
+
+def _ps_opening(s, d, low, end):
+    """Where the literal that ends before `end` opens: the nearest delimiter `d` (a quote, or a quote escaped for an
+    outer string) at or after `low`, looking backwards past the escaped ones inside the literal: a doubled one
+    ('it''s', "a""b"), PowerShell's `", a backslash-escaped quote and sh's '\'' and '"'"'. With none left, the
+    farthest one passed over; -1 when there is no delimiter at all."""
+    n, i, far = len(d), end, -1
+    while True:
+        j = s.rfind(d, low, i)
+        if j < 0:
+            return far
+        if d == "'" and j - 3 >= low and s.startswith("'\\'", j - 3):
+            far = i = j - 3
+        elif d == "'" and j - 4 >= low and s.startswith("'\"'\"", j - 4):
+            far = i = j - 4
+        elif j - n >= low and s.startswith(d, j - n):
+            far = i = j - n
+        elif j - 1 >= low and (s[j - 1] == "`" and d != "'" or n == 1 and s[j - 1] == "\\"):
+            far, i = j, j - 1
+        else:
+            return j
+
+
+def _ps_piped(s):
+    """`s` with each quoted literal that is piped into ConvertTo-SecureString redacted: 'pw' | ConvertTo-SecureString,
+    wherever the literal starts (after -Command ", in a Markdown code span). The literal is found from its
+    closing quote backwards (see _ps_opening), within 400 characters, so the cost is bounded by the number of
+    pipes. Quotes that are themselves escaped for an outer string delimit it too (\"pw\" | ... in JSON or a
+    double-quoted sh string, '\''pw'\'' | ... in a single-quoted one). A path, a file that Get-Content reads
+    and, in double quotes, a variable ("$pw", "$env:PW") are no literal."""
+    out, last = [], 0
+    for m in _PS_PIPE_RE.finditer(s):
+        end = m.start() - 1  # the closing quote
+        if end < last:
+            continue
+        quote, low = s[end], max(last, end - 400)
+        if end - 1 >= low and s[end - 1] == "\\":
+            d = "\\" + quote
+        elif quote == "'" and end - 3 >= low and s.startswith("'\\'", end - 3):
+            d = "'\\''"
+        else:
+            d = quote
+        close = end - len(d) + 1  # where the closing delimiter starts
+        j = _ps_opening(s, d, low, close)
+        if j < 0 and d != quote:  # no such delimiter opens it: a plain quote, then
+            d, close = quote, end
+            j = _ps_opening(s, d, low, close)
+        if j < 0:
+            continue
+        body = s[j + len(d):close]
+        if not body or _PS_PATH_RE.match(body) or _PS_READ_RE.search(s, max(0, j - 16), j) \
+                or quote == '"' and _PS_VAR_RE.fullmatch(body):
+            continue
+        out += (s[last:j], "[redacted]")
+        last = end + 1
+    out.append(s[last:])
+    return "".join(out)
+
+
 # A command-line flag that names a secret (--password, --api-key, --db-password, -token ...): the next argument,
 # or what follows its '=', is its value, the usual form in .mcp.json args and hook commands. A --no-... flag
 # takes no value. A one-letter flag (mysql's -p, redis-cli's -a) is not one: most tools use those for other things.
-# The names keytool, redis and openssl glue together (-storepass, --requirepass, -passin pass:<value>) count too.
-_SECRET_FLAG = (r"--?(?!no-)(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:password|passwd|pwd|pass(?:phrase)?|secret|token"
+# The names keytool, redis and openssl glue together (-storepass, --requirepass, -passin pass:<value>) count too,
+# and so do camelCase and PascalCase names whose last word is the secret one (--accessToken, --clientSecret,
+# -ClientSecret; --tokenizer and --keyFile are not).
+_SECRET_FLAG = (r"--?(?!no-)(?:(?:[A-Za-z0-9]{1,20}[_-]){0,3}|(?-i:[A-Za-z][a-z0-9]{0,19}(?:[A-Z][a-z0-9]{1,19}){0,2}(?=[A-Z])))"
+                r"(?:password|passwd|pwd|pass(?:phrase)?|secret|token"
                 r"|bearer|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|account[_-]?key|key|auth|credentials?"
                 r"|(?:src|dest)?storepass|keypass"
                 r"|requirepass|masterauth|passin|passout)")
 # Between a flag and its value: spaces, '=', or a list boundary when the text quotes an argument list
 # ("--password", "<value>", also JSON-escaped: \"--password\", \"<value>\"), as a note that copies .mcp.json args
 # does, quoted arguments side by side ('--password' '<value>', as PowerShell's & 'tool' '-passout' 'pass:x'), or a
-# quoted flag, ':' and a quoted value, as docopt prints its argument dict ({"--password": "<value>"}). In a YAML sequence joined onto one line (- --password - <value>, items quoted or not) the flag must be an
-# item itself, so help text (--password - prompts for it) keeps its words.
+# quoted flag, ':' and a quoted value, as docopt prints its argument dict ({"--password": "<value>"}). In a YAML
+# sequence joined onto one line (- --password - <value>, items quoted or not) the flag must be an item itself, so
+# help text (--password - prompts for it) keeps its words.
 _LIST_SEP = r"(?:\\?[\"'](?:[ \t]{0,3},[ \t]{0,3}|[ \t]{0,3}:[ \t]{0,3}(?=\\?[\"'])|[ \t]{1,3}(?=\\?[\"'])))"
 _ITEM = r"(?:(?<=-[ \t])(?<![^\s]-[ \t])|(?<=-[ \t][\"'])(?<![^\s]-[ \t][\"']))"
 _YAML_SEP = r"(?:[\"'])?[ \t]{1,3}-[ \t]{1,3}"
@@ -185,19 +374,15 @@ _YAML_SEP = r"(?:[\"'])?[ \t]{1,3}-[ \t]{1,3}"
 # `br` marks those last two, where an ALL-CAPS word is a placeholder.
 _FLAG_AT = r"(?:(?<=[\[`])(?P<br>)|(?<![^\s\"'(]))"
 # A placeholder, not a secret: <pw>, a choice list ({basic,oauth}) and, right after '[' or a backtick (a usage
-# line's brackets, a code span), an ALL-CAPS word that names what goes there, as argparse prints a flag's value:
-# TOKEN, PASSWORD, YOUR_API_KEY, USER:PASS, the glued APIKEY or STOREPASS of --apikey and -storepass, FILE, PATH
-# (CORRECTHORSEBATTERY and HUNTERKEY name nothing, so they are values). Nor is a value
-# that is the next long flag (the password left to a prompt), a variable ($TOKEN), in a YAML sequence a key (the
-# next item is a mapping: - --token - name: build), a flag's type as Go and cobra print it (-token string) or, as
-# openssl's -passin takes it, a source (env:NAME, file:PATH, fd:N, stdin).
-_CAPS_PLACEHOLDER = (r"(?-i:(?:[A-Z][A-Z0-9]{0,20}_){0,3}(?:PASSWORD|PASSWD|PASSPHRASE|PASS|PWD|PW|TOKEN|KEY|SECRET|AUTH"
-                     r"|CREDENTIALS?|CREDS?|USER(?:NAME)?|NAME|VALUE|STRING|TEXT|APIKEY|ACCESSKEY|SECRETKEY|ACCOUNTKEY"
-                     r"|(?:SRC|DEST)?STOREPASS|KEYPASS|REQUIREPASS|MASTERAUTH|PASSIN|PASSOUT|BEARER|PAT|JWT|SAS"
-                     r"|FILE|PATH|KEYFILE|HASH)(?:_[A-Z][A-Z0-9]{0,20}){0,3})")
+# line's brackets, a code span) or in a flow sequence, an ALL-CAPS word that names what goes there, as argparse
+# prints a flag's value: TOKEN, PASSWORD, YOUR_API_KEY, USER:PASS, the glued APIKEY, AUTHTOKEN or STOREPASS of
+# --apikey, --authtoken and -storepass, FILE, PATH (CORRECTHORSEBATTERY and HUNTERKEY name nothing, so they are
+# values). Nor is a value that is the next long flag (the password left to a prompt), a variable ($TOKEN), in a
+# YAML sequence a key (the next item is a mapping: - --token - name: build), a flag's type as Go and cobra print
+# it (-token string) or, as openssl's -passin takes it, a source (env:NAME, file:PATH, fd:N, stdin).
 _PLACEHOLDER = r"(?:" + _PLACEHOLDER_ANY + r"|(?(br)" + _CAPS_PLACEHOLDER + r"|(?!)))" + _PLACEHOLDER_END
 _TYPE_WORD = r"(?-i:string(?:Array|Slice)?|strings|duration|bool|u?int(?:8|16|32|64)?|float(?:32|64)?|value)" + _PLACEHOLDER_END
-_NOT_A_VALUE = (r"(?!--[A-Za-z]|(?:env|file|fd):[^\s\"']|stdin(?![^\s\"'])|" + _VAR_VALUE
+_NOT_A_VALUE = (r"(?!--[A-Za-z]|(?:env|file|fd):[^\s\"']|stdin(?![^\s\"'])|" + _VAR_VALUE + r"|" + _QUOTED_PLACEHOLDER
                 + r"|" + _TYPE_WORD + r"|" + _PLACEHOLDER + r")")
 _YAML_KEY = r"(?![\"']?[A-Za-z_][\w-]{0,63}[\"']?:(?!\S))"  # the next item of a sequence is a mapping: - name: build
 _SECRET_FLAG_RE = re.compile(r"(?i)(?=-)((?:" + _FLAG_AT + _SECRET_FLAG + r"(?:[ \t]{1,3}|=|" + _LIST_SEP + r")|"
@@ -206,11 +391,17 @@ _SECRET_FLAG_RE = re.compile(r"(?i)(?=-)((?:" + _FLAG_AT + _SECRET_FLAG + r"(?:[
 # [--password, x, --port, 6380]; padded or wrapped over lines, [ --password, x ]; or with ','): a flag right after
 # '[' or a comma, then a comma and the next item, quoted whole or up to the next ',' or ']' (so prose such as
 # [--token, which is required] keeps its words)
-_FLOW_AT = r"(?:(?:(?<=\[)|(?<=\[[ \t])|(?<=\[[ \t]{2}))(?P<br>)|(?<=,[ \t])|(?<=,))"
-_FLOW_VALUE = r"(" + _DQ_VALUE + r"|" + _SQ_VALUE + r"|[^\s\"'`,\[\]]{4,200}(?=[ \t]{0,3}[,\]]))"
+_FLOW_AT = r"(?:(?<=\[)|(?<=\[[ \t])|(?<=\[[ \t]{2})|(?<=,[ \t])|(?<=,))(?P<br>)"
+_FLOW_VALUE = (r"(" + _QUOTED_SUBST + r"|" + _DQ_VALUE + r"|" + _SQ_VALUE + r"|" + _SUBST_WHOLE + r"|`[^`\n]{1,200}`"
+               r"|[^\s\"'`,\[\]]{4,200}(?=[ \t]{0,3}[,\]]))")
 _SECRET_FLOW_RE = re.compile(r"(?i)(?=-)(" + _FLOW_AT + _SECRET_FLAG + r",[ \t]{0,3}" + _NOT_A_VALUE + r")" + _FLOW_VALUE)
 _SECRET_FLAG_ARG_RE = re.compile(r"(?i)" + _SECRET_FLAG)
-_SECRET_FLAG_EQ_RE = re.compile(r"(?is)\A(\s*" + _SECRET_FLAG + r"=)(?!" + _MCP_VAR + r"\s*\Z).+")  # one argument: --password=<value>
+# one argument: --password=<value>
+_SECRET_FLAG_EQ_RE = re.compile(r"(?is)\A(\s*" + _SECRET_FLAG + r"=)(?!" + _MCP_VAR + r"\s*\Z).+")
+# `ngrok authtoken <value>`, `auth token <value>`: the word after it, unless it is a placeholder (<token>,
+# AUTH_TOKEN, YOUR_AUTHTOKEN)
+_AUTH_TOKEN_RE = re.compile(r"(?i)(\bauth(?:entication)?[ _-]?token[ \t]{1,3})(?!(?:" + _PLACEHOLDER_ANY + r"|"
+                            + _CAPS_PLACEHOLDER + r")" + _PLACEHOLDER_END + r")([A-Za-z0-9._-]{8,})")
 # The password in a name:password argument (curl's -u, --user, -U and --proxy-user): a quoted one to its closing
 # quote, spaces and all, also when only the password is quoted (-u admin:'p w'); an unquoted one to the next space.
 # The name may be a shell default (${CI_USER:-ci}) or a cmd variable (%USERNAME%); it may be empty (-u :password,
@@ -219,7 +410,8 @@ _SECRET_FLAG_EQ_RE = re.compile(r"(?is)\A(\s*" + _SECRET_FLAG + r"=)(?!" + _MCP_
 # Windows path (python -u C:\hooks\x.py runs Python unbuffered: a drive letter and a slash, then a name ending in
 # an extension before a space, a quote, punctuation or a shell operator, or a folder and another slash after a
 # backslash or a capital drive letter, which a one-letter name's password rarely has); not a date format (date -u
-# +%H:%M), a command substitution ($(id -u):$(id -g)), a shell default with no ':' in it (${UID:-1000},
+# +%H:%M), a command substitution that reads its value ($(id -u):$(id -g), admin:$(cat pw.txt); one that prints a
+# literal is a password, admin:$(echo pw | base64 -d)), a shell default with no ':' in it (${UID:-1000},
 # ${CLAUDE_PLUGIN_ROOT:-.}/x.py; ${CREDS:-admin:pw} holds a password) or a numeric uid:gid (docker -u 1000:1000).
 # A name repeated as its password (admin:admin) is still a password, except among the options of docker, podman
 # or nerdctl run, exec or create, whose -u takes user:group (-u node:node, -u 1001:0; see _CONTAINER_RUN_RE).
@@ -236,45 +428,69 @@ _DRIVE_IN_DQ = r"(?:" + _DRIVE_PATH + r"[^\"\n]{0,200}?" + _PATH_END + r"\\?\"|"
 _DRIVE_IN_SQ = r"(?:" + _DRIVE_PATH + r"[^'\n]{0,200}?" + _PATH_END + r"'|" + _DIRS_QUOTED + r")"
 _DRIVE_BARE = r"(?:" + _DRIVE_PATH + r"[^\s\"']{0,200}?" + _PATH_END + _PATH_STOP + r"|" + _DIRS_BARE + r")"
 _SHELL_DEFAULT = r"\$\{\w{1,64}:[-=?+][^}\s]{0,64}\}"
-# a shell default that is no name:password: no ':' in its word (${UID:-1000}), or a path follows it
-_NOT_A_USER_DEFAULT = r"(?:\$\{\w{1,64}:[-=?+][^}\s:]{0,64}\}(?!:)|" + _SHELL_DEFAULT + r"(?=/))"
+# a shell default with no ':' in its word is a name when ':' follows it (${DB_USER:-admin}:...); one with a ':'
+# holds the pair itself (${CREDS:-admin:...}), and its password starts inside it
+_SHELL_NAME = r"\$\{\w{1,64}:[-=?+][^}\s:]{0,64}\}"
+_NAME_OR = r"(?:" + _SHELL_NAME + r"(?=:)|(?!" + _SHELL_NAME + r":)"  # ...(?:the other names)) closes it
+# a shell default that is no name:password: no ':' in or after its word (${UID:-1000}), or a path follows it
+_NOT_A_USER_DEFAULT = r"(?:" + _SHELL_NAME + r"(?!:)|" + _SHELL_DEFAULT + r"(?=/))"
 _IPV6_AFTER = r":[0-9A-Fa-f:.]{0,45}(?![^\s\"'`])"  # -u ::1
 
 
 def _not_a_user_password(drive, name_class):
     return (r"(?!" + drive + r"|\+%|" + _NOT_A_USER_DEFAULT + r"|(?P<uid>\d{1,10}):(?P=uid)(?![^\s\"'`])|"
-            + name_class + r"{0,64}:\$\()"
-            r"(?:" + _SHELL_DEFAULT + r"|" + name_class + r"{1,64}|\"\"(?=:)|''(?=:)"
+            + name_class + r"{0,64}:\$" + _SUBST + r")"
+            + _NAME_OR + r"(?:" + name_class + r"{1,64}|\"\"(?=:)|''(?=:)"
             r"|(?:(?<=[ \t=])|(?<=[ \t=,\\][\"'])|(?<=-[uU][\"'])(?<![\"']-[uU][\"']))(?=:(?!" + _IPV6_AFTER + r"))"
-            r"|(?<=-[uU])(?<!\[-[uU])(?=:(?!\w{1,64}\(|" + _IPV6_AFTER + r")))")
+            r"|(?<=-[uU])(?<!\[-[uU])(?=:(?!\w{1,64}\(|" + _IPV6_AFTER + r"))))")
 
 
 _NOT_A_PASSWORD = r"(?!//|" + _VAR_VALUE + r"|" + _PLACEHOLDER + r")"
-# a quoted password to its closing quote, past a quote escaped inside it as in _DQ_VALUE and _SQ_VALUE
+# -u in a flow sequence ([-u, admin:x], [--user,'admin:x']): the item after it, quoted (past \" and '' inside it)
+# or up to the next ',' or ']'. It runs first: the last rule below would take the rest of the sequence for the
+# password, so it leaves alone a -u,name: whose password this rule has redacted.
+_FLOW_DONE = r"(?!,(?:" + _SHELL_NAME + r"|[^\s:\"',\[\]]{0,64}):\[redacted\])"
+_USER_FLOW_RE = re.compile(r"(?=-)(" + _FLOW_AT + r"(?:-[uU]|--(?:proxy-)?user),[ \t]{0,3}(?P<fq>[\"'])?"
+                           + _not_a_user_password(_DRIVE_BARE, r"[^\s:\"',\[\]]") + r":)" + _NOT_A_PASSWORD
+                           + r"((?(fq)(?:" + _SUBST_WHOLE + r"|(?:[^\"'\n,\[\]]|(?<=\\)\"|''){1,200})(?=[\"'][ \t]{0,3}[,\]])"
+                           r"|(?:" + _SUBST_WHOLE + r"|`[^`\n]{1,200}`|[^\s\"'`,\[\]]{1,200}(?=[ \t]{0,3}[,\]]))))")
+# a quoted password to its closing quote, past a quote escaped inside it as in _DQ_VALUE and _SQ_VALUE (when the
+# argument's own quotes are escaped, \"name:password\", the closing one keeps its backslash)
+_ESCAPED_QUOTE_AHEAD = r"(?<=[\\`])(?<![\\`]{2})"  # the quote ahead is escaped
+_QUOTE_GOES_ON_AHEAD = r"(?=\"(?:[^\s\"]|" + _NEXT_WORD + r"))"
 _USER_PASSWORD_RES = (
-    re.compile(_USER_FLAG + r"\\?\"" + _not_a_user_password(_DRIVE_IN_DQ, r"[^\s:\"]") + r":)" + _NOT_A_PASSWORD
-               + r"([^\"\n]{1,200}(?:(?<=[\\`])\"[^\s\"\\`]{0,200}[\\`]?){0,3})(?=\")"),
+    _USER_FLOW_RE,
+    re.compile(_USER_FLAG + r"(?P<esc>\\)?\"" + _not_a_user_password(_DRIVE_IN_DQ, r"[^\s:\"]") + r":)" + _NOT_A_PASSWORD
+               + r"(" + _SUBST_WHOLE + r"(?=\\?\")|[^\"\n]{1,200}(?:" + _ESCAPED_QUOTE_AHEAD + _QUOTE_GOES_ON_AHEAD
+               + r"\"[^\"\n]{0,200}){0,8})"
+               r"(?(esc)(?=\\\")|(?=\"))"),
     re.compile(_USER_FLAG + r"'" + _not_a_user_password(_DRIVE_IN_SQ, r"[^\s:']") + r":)" + _NOT_A_PASSWORD
                + r"((?:[^'\n]|''|'\\''|'\"'\"'){1,200})(?=')"),
     # a quote left open (or a quoted value past 200 characters): its first word
     re.compile(_USER_FLAG + r"\\?[\"']" + _not_a_user_password(r"(?:%s|%s|%s)" % (_DRIVE_IN_DQ, _DRIVE_IN_SQ, _DRIVE_BARE),
-                                                               r"[^\s:\"']") + r":)" + _NOT_A_PASSWORD + r"([^\s\"']{1,200})"),
-    re.compile(_USER_FLAG + _not_a_user_password(_DRIVE_BARE, r"[^\s:\"']") + r":)" + _NOT_A_PASSWORD
-               + r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|\\\"[^\"\n]{1,200}\"|[\"']?(?:\\[ \t]|[^\s\"']){1,200})"),
+                                                               r"[^\s:\"']")
+               + r":)" + _NOT_A_PASSWORD + r"(\[redacted\]|[^\s\"']{1,200})"),
+    # only the password quoted, a substitution that is no reference taken whole, or a bare password (one that is
+    # [redacted] already ends there, as in _VALUE_FORMS)
+    re.compile(_USER_FLAG + _FLOW_DONE + _not_a_user_password(_DRIVE_BARE, r"[^\s:\"']") + r":)" + _NOT_A_PASSWORD
+               + r"(" + _ANSI_C_VALUE + r"|" + _QUOTED_SUBST + r"|\$?" + _DQ_VALUE + r"|" + _SQ_VALUE + r"|\\\"[^\"\n]{1,200}\"|"
+               + _SUBST_WHOLE
+               + r"|`[^`\n]{1,200}`|\[redacted\]|[\"']?(?:\\[ \t]|[^\s\"']){1,200})"),
 )
-# -u in a flow sequence ([-u, admin:x], [--user, 'admin:x']): the item after it, quoted or up to the next ',' or ']'
-_USER_FLOW_RE = re.compile(r"(?=-)(" + _FLOW_AT + r"(?:-[uU]|--(?:proxy-)?user),[ \t]{1,3}[\"']?"
-                           + _not_a_user_password(_DRIVE_BARE, r"[^\s:\"',\[\]]") + r":)" + _NOT_A_PASSWORD
-                           + r"([^\"'\n,\[\]]{1,200}(?=[\"'][ \t]{0,3}[,\]])|[^\s\"'`,\[\]]{1,200}(?=[ \t]{0,3}[,\]]))")
-# docker, podman or nerdctl run, exec or create (also docker compose or docker-compose run and exec): there -u
-# takes user:group, but only among the command's own options. Those end at the first word that is no option and
-# no option's value (the image, container or service), at ; | & or a line break, or after 400 characters: a -u
-# after them belongs to the command run inside (docker exec es01 curl -u elastic:pw). An option takes the next word
-# as its value only when it is one that docker documents with a value; any other is taken for a switch, so an
-# unknown option ends the span early (the -u after it is redacted) rather than late.
+# docker, podman or nerdctl run, exec or create (also docker compose or docker-compose run and exec, and after
+# global options: docker --context prod exec, docker compose -f x.yml exec): there -u takes user:group, but only
+# as one of the command's own options. Those end at the first word that is no option and no option's value (the
+# image, container or service), at ; | & or a line break, or after 400 characters: a -u after them belongs to the
+# command run inside (docker exec es01 curl -u elastic:pw), and so does one inside an option's quoted value
+# (--health-cmd "curl -u admin:admin ..."). An option takes the next word as its value only when it is one that
+# docker documents with a value; any other is taken for a switch, so an unknown option ends the span early (the
+# -u after it is redacted) rather than late. A quoted value is one word, spaces and all, and a line continuation
+# joined onto the line (a lone \, ` or ^) is skipped.
 _CONTAINER_WORD_RE = re.compile(r"(?i)docker|podman|nerdctl")
-_CONTAINER_RUN_RE = re.compile(r"(?i)\b(?:docker|podman|nerdctl)(?:-compose)?(?:\.exe)?[ \t]{1,3}"
-                               r"(?:(?:container|compose)[ \t]{1,3})?(?:run|exec|create)\b")
+_CONTAINER_GLOBAL = (r"(?:[ \t]{1,3}--?[A-Za-z][\w-]{0,30}(?:=[^\s;|&]{1,200}|[ \t]{1,3}(?!(?:run|exec|create|compose|container)\b)"
+                     r"[^\s;|&-][^\s;|&]{0,200})?){0,4}")
+_CONTAINER_RUN_RE = re.compile(r"(?i)\b(?:docker|podman|nerdctl)(?:-compose)?(?:\.exe)?" + _CONTAINER_GLOBAL + r"[ \t]{1,3}"
+                               r"(?:(?:container|compose)" + _CONTAINER_GLOBAL + r"[ \t]{1,3})?(?:run|exec|create)\b")
 _CONTAINER_VALUE_LONG = ("""add-host annotation arch attach blkio-weight cap-add cap-drop cgroup-parent cgroupns
     cidfile cpu-period cpu-quota cpu-shares cpus cpuset-cpus cpuset-mems detach-keys device dns dns-option dns-search
     domainname entrypoint env env-file expose gpus group-add health-cmd health-interval health-retries
@@ -282,34 +498,40 @@ _CONTAINER_VALUE_LONG = ("""add-host annotation arch attach blkio-weight cap-add
     log-driver log-opt mac-address memory memory-reservation memory-swap memory-swappiness mount name net network
     network-alias os pid pids-limit platform pod publish pull restart runtime secret security-opt shm-size stop-signal
     stop-timeout storage-opt sysctl tmpfs ulimit user userns uts variant volume volumes-from workdir""".split())
-_WORD = r"[^\s;|&]+"
-# The options after the command's name, as many as follow one another (a cluster of switch letters may end in a
-# value letter, as -it does not and -itu does; -uapp:app holds its value)
-_CONTAINER_OPTIONS_RE = re.compile(r"(?i)(?:[ \t]{1,10}(?:--(?:" + "|".join(_CONTAINER_VALUE_LONG) + r")(?:=" + _WORD[:-1]
-                                   + r"*|[ \t]{1,10}" + _WORD + r")|--" + _WORD + r"|-(?-i:[^\s;|&acehlmpuvw-])*"
-                                   r"(?-i:[acehlmpuvw])[ \t]{1,10}" + _WORD + r"|-" + _WORD + r"))*")
+_WORD_PART = r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[^\s;|&\"'])"  # a character of a word, or a quoted stretch of it
+_WORD = _WORD_PART + r"+"
+# One option after the command's name with its value (a cluster of switch letters may end in a value letter, as
+# -it does not and -itu does; -uapp:app holds its value), or a line continuation
+_CONTAINER_ITEM_RE = re.compile(r"(?i)[ \t]{1,10}(?:(--(?:" + "|".join(_CONTAINER_VALUE_LONG) + r")(?:=" + _WORD_PART
+                                + r"*|[ \t]{1,10}" + _WORD + r")|--" + _WORD + r"|-(?-i:[^\s;|&acehlmpuvw-])*"
+                                r"(?-i:[acehlmpuvw])[ \t]{1,10}" + _WORD + r"|-" + _WORD + r")|[\\`^](?=[ \t]|\Z))")
 _NAME_BEFORE_COLON_RE = re.compile(r"(?:\A-[uU]|(?<![^\s\"'=,\[\](`]))([^\s:\"'=,\[\](`]{1,64}):\Z")  # -uapp: names app
 
 
 class _ContainerRuns:
-    """The option spans of the docker, podman or nerdctl run, exec and create commands in one string, found once,
-    so that each -u match asks in log time whether it is one of their options."""
+    """Where the own options of the docker, podman or nerdctl run, exec and create commands in one string start,
+    found once, so that each -u match asks in constant time whether it is one of them."""
 
     def __init__(self, s):
-        self.starts, self.stops = [], []
+        self.options = set()
         for m in _CONTAINER_RUN_RE.finditer(s):
-            self.starts.append(m.end())
-            self.stops.append(_CONTAINER_OPTIONS_RE.match(s, m.end(), m.end() + 400).end())
+            pos, stop = m.end(), m.end() + 400
+            while True:
+                item = _CONTAINER_ITEM_RE.match(s, pos, stop)
+                if not item:
+                    break
+                if item.group(1) is not None:
+                    self.options.add(item.start(1))
+                pos = item.end()
 
-    def before(self, pos):
-        """Whether `pos` is among the options of such a command."""
-        i = bisect.bisect_right(self.starts, pos) - 1
-        return i >= 0 and pos < self.stops[i]
+    def option_at(self, pos):
+        """Whether one of such a command's own options starts at `pos`."""
+        return pos in self.options
 
 
 def _user_password_sub(m, cache):
     """The name:password match `m` with its password redacted, unless it is an option of docker or podman run,
-    exec or create and the 'password' is the name again or a number: then it is user:group. The commands' spans
+    exec or create and the 'password' is the name again or a number: then it is user:group. The commands' options
     are found once for each text a pass works on, the first time a match needs them, and kept in `cache`."""
     head, value = m.group(1), m.group(m.re.groups)
     name, group = _NAME_BEFORE_COLON_RE.search(head), value.strip("\"'\\")
@@ -317,20 +539,23 @@ def _user_password_sub(m, cache):
         if cache.get("text") is not m.string:
             cache["text"] = m.string
             cache["runs"] = _ContainerRuns(m.string) if _CONTAINER_WORD_RE.search(m.string) else None
-        if cache["runs"] is not None and cache["runs"].before(m.start()):
+        if cache["runs"] is not None and cache["runs"].option_at(m.start()):
             return m.group(0)
     return head + "[redacted]"
 
 
 # The same in .mcp.json args, one argument at a time: the argument after -u, -U, --user or --proxy-user keeps its
-# `name:` and loses the rest, as does a single --user=name:<rest> or -u<name>:<rest> argument.
+# `name:` and loses the rest, as does a single --user=name:<rest> or -u<name>:<rest> argument. No shell reads these
+# arguments, so a $(...) there is a literal too.
 _USER_FLAG_ARG_RE = re.compile(r"-[uU]|--(?:proxy-)?user")
 _NOT_A_USER_ARG = (r"(?!" + _DRIVE_PATH + r".{0,200}?" + _PATH_END + r"\s*\Z|" + _DRIVE_DIR + r"\\?[^\n:\\/]{1,64}[\\/]"
-                   r"|\+%|" + _NOT_A_USER_DEFAULT + r"|(?P<uid>\d{1,10}):(?P=uid)\s*\Z|[^:\s]{0,64}:\$\()"
-                   r"(?:" + _SHELL_DEFAULT + r"|[^:\s]{1,64}|(?=:(?!:[0-9A-Fa-f:.]{0,45}\s*\Z)))")
+                   r"|\+%|" + _NOT_A_USER_DEFAULT + r"|(?P<uid>\d{1,10}):(?P=uid)\s*\Z)"
+                   + _NAME_OR + r"(?:[^:\s]{1,64}|(?=:(?!:[0-9A-Fa-f:.]{0,45}\s*\Z))))")
 _USER_ARG_VALUE_RE = re.compile(r"(?s)\A(\s*" + _NOT_A_USER_ARG + r":)(?!//|" + _MCP_VAR + r"\s*\Z).+")
 _USER_ARG_EQ_RE = re.compile(r"(?s)\A(\s*(?:--(?:proxy-)?user=|-[uU])" + _NOT_A_USER_ARG + r":)(?!//|" + _MCP_VAR + r"\s*\Z).+")
 _VAR_ARG_RE = re.compile(r"\s*" + _MCP_VAR + r"\s*")  # an argument that is a variable alone
+_SHELL_COMMAND_RE = re.compile(r"(?i)(?:\A|[\\/])(?:sh|bash|zsh|dash|ksh|fish|cmd|powershell|pwsh)(?:\.exe)?\Z")
+_DOLLAR_LITERAL_RE = re.compile(r"\$(?!\{[A-Za-z_]\w{0,63}(?:\}|:-))")  # not ${VAR} or ${VAR:-default}
 _EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![\w-])")
 _PHONE_RE = re.compile(r"(?<![\w+])\+[1-9](?:[ .()-]{0,2}[0-9]){6,14}(?![0-9])")  # international form only
 _LONG_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}")
@@ -345,22 +570,41 @@ def _long_token(m):
     return "[redacted]" if opaque else t
 
 
+def _redacted(m):
+    return m.group(1) + "[redacted]"
+
+
 def redact(s, long_tokens=True):
     """`s` with secrets and personal data replaced by [redacted]: known token formats, private keys (and
     all text after one), passwords in URLs, authorization headers, `password=`/`token:`-style values, the
     value after a flag such as `--password` or `--api-key` (a quoted value whole), the password in `-u
     name:password`, e-mail addresses and international phone numbers, and, with `long_tokens`, opaque 32+
-    character strings (not for ids, where hyphenated names would trip it)."""
+    character strings (not for ids, where hyphenated names would trip it). Redacting the result again changes
+    nothing, so text may pass through here more than once (an argument, then the command line it is part of)."""
     s = _PRIVATE_KEY_RE.sub("[redacted]", str(s if s is not None else ""))
     # ConvertTo-SecureString before the flag rule, which would take the cmdlet's name as -Password's value
-    for rx in (_URL_PASSWORD_RE, _URL_QUERY_KEY_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _PS_SECURE_RE,
-               _PS_PIPED_RE, _K8S_ENV_RE, _AWS_SET_RE, _SECRET_KV_RE, _SECRET_FLAG_RE, _SECRET_FLOW_RE):
-        s = rx.sub(lambda m: m.group(1) + "[redacted]", s)
+    for rx in (_URL_PASSWORD_RE, _URL_QUERY_KEY_RE, _AUTH_HEADER_RE, _BEARER_RE, _B64_PAIR_RE, _AUTH_TOKEN_RE, _PS_SECURE_RE):
+        s = rx.sub(_redacted, s)
+    s = _ps_piped(s)
+    for rx in (_K8S_ENV_RE, _AWS_SET_RE, _CALL_KEY_RE, _SECRET_KV_RE, _SECRET_FLAG_RE, _SECRET_FLOW_RE):
+        s = rx.sub(_redacted, s)
     cache = {}
-    for rx in _USER_PASSWORD_RES + (_USER_FLOW_RE,):
+    for rx in _USER_PASSWORD_RES:
         s = rx.sub(lambda m: _user_password_sub(m, cache), s)
     s = _PHONE_RE.sub("[redacted]", _EMAIL_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", s)))
     return _LONG_TOKEN_RE.sub(_long_token, s) if long_tokens else s
+
+
+def redact_argument(s):
+    """One .mcp.json argument with the secrets inside it redacted (a header in a --header argument, KEY=value).
+    No shell reads the argument and Claude Code expands only ${VAR} and ${VAR:-default} in it, so any other `$` is
+    a literal there: it is hidden from the variable rules while the argument is redacted."""
+    s = str(s if s is not None else "")
+    if "\ue000" in s:  # the stand-in itself: no telling it from a '$' afterwards
+        return redact(s, long_tokens=False)
+    return redact(_DOLLAR_LITERAL_RE.sub("\ue000", s), long_tokens=False).replace("\ue000", "$")
+
+
 CTRL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # C0 controls other than tab and line breaks, and DEL
 # Whitespace to `\s` that CTRL_RE or _HIDDEN_RE deletes: made a space first, so text is joined where it is
 # redacted and no flag is glued to its value
@@ -1756,10 +2000,13 @@ def _plugin_mcp(root, pj, issues=None):
                 continue
             args = [text_of(x) for x in as_list(cfg.get("args"))[:4]]
             # the whole value of --password and the like, even one with spaces in it: the argument after the
-            # flag, or the rest of a --password=<value> argument; and the password of a name:password argument
+            # flag, or the rest of a --password=<value> argument; and the password of a name:password argument.
+            # Then each argument on its own (a header, KEY=value), unless the command is a shell, whose
+            # arguments are shell text that the pass over the whole target reads as such.
+            inner = (lambda x: x) if _SHELL_COMMAND_RE.search(text_of(cfg.get("command")).strip()) else redact_argument
             args = ["[redacted]" if n and _SECRET_FLAG_ARG_RE.fullmatch(args[n - 1].strip()) and not _VAR_ARG_RE.fullmatch(x)
                     else _USER_ARG_VALUE_RE.sub(r"\1[redacted]", x) if n and _USER_FLAG_ARG_RE.fullmatch(args[n - 1].strip())
-                    else _USER_ARG_EQ_RE.sub(r"\1[redacted]", _SECRET_FLAG_EQ_RE.sub(r"\1[redacted]", x))
+                    else inner(_USER_ARG_EQ_RE.sub(r"\1[redacted]", _SECRET_FLAG_EQ_RE.sub(r"\1[redacted]", x)))
                     for n, x in enumerate(args)]
             target = cfg.get("url") or " ".join([text_of(cfg.get("command"))] + args)
             servers[name] = {

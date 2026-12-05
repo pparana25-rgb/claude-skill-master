@@ -1129,10 +1129,29 @@ class MergedDocsTests(unittest.TestCase):
     def test_flags_in_the_docs_exist(self):
         opts, _ = cli_names()
         for path in (README, CLAUDE_MD, REGISTRY_README):
-            for span in code_spans(read(path)):
+            text = read(path)
+            if path == README:  # its Redaction section quotes other programs' command lines (checked below)
+                text = text.replace(section(text, "Redaction"), "")
+            for span in code_spans(text):
                 for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", span):
                     with self.subTest(file=path.name, flag=flag):
                         self.assertIn(flag, opts | self.EXTERNAL_FLAGS)
+
+    def test_readme_redaction_examples_are_what_the_cli_prints(self):
+        # | `text` | `printed or stored as` | rows: the second cell is the exact output, or says "unchanged"; a
+        # note in parentheses may follow it. A '|' inside a cell is written \|.
+        rows = re.findall(r"(?m)^\| `(.+?)` \| (?:`(.+?)`|(unchanged))(?: \([a-z ]+\))? \|$", section(read(README), "Redaction"))
+        self.assertGreaterEqual(len(rows), 30)
+        self.assertEqual(len(rows), len(re.findall(r"(?m)^\| `", section(read(README), "Redaction"))))
+        for text, stored, unchanged in rows:
+            text = text.replace("\\|", "|")
+            expected = text if unchanged else stored.replace("\\|", "|")
+            with self.subTest(text=text):
+                self.assertEqual(sm.sanitize(text, 4000), expected)
+                self.assertEqual(sm.shown(text, None), expected)
+                self.assertEqual(sm.redact(expected), expected)
+        kept = [text for text, _, unchanged in rows if unchanged]
+        self.assertGreaterEqual(len(kept), 10)
 
     def test_readme_lists_the_state_dir_order_the_cli_uses(self):
         where = section(read(README), "Where data lives")
