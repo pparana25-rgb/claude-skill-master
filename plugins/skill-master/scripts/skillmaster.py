@@ -90,19 +90,30 @@ _BEARER_RE = re.compile(r"(?i)(\bbearer[ \t]{1,3})([A-Za-z0-9._~+/-]{16,}=*)")
 # or a Markdown backtick and runs on over shell-escaped spaces (correct\ horse). The quoted forms are bounded, so a quote left open costs a bounded scan from each match
 # start; an unclosed or overlong quoted value loses its first word, as an unquoted one would.
 _SECRET_VALUE = r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|\\\"[^\"\n]{1,200}\"|[\"'`]?(?:\\[ \t]|[^\s\"'`,;&]){4,})"
-# `pass` and `pwd` only as the end of a longer name or a quoted key (DB_PASS, MYSQL_PWD, ;PWD=, "pass":), so
-# PWD=/home/me, bypass=true and "tests: pass=10" are kept
-_SECRET_KV_RE = re.compile(r"(?i)((?:password|passwd|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key|accountkey"
-                           r"|auth|(?<=[_;\"'])(?:pass|pwd)|credentials?)(?:\\?[\"'])?[ \t]{0,3}[:=][ \t]{0,3})" + _SECRET_VALUE)
+# `pass` and `pwd` only as the end of a longer name (DB_PASS, MYSQL_PWD, ;PWD=) or as a quoted key with a quoted
+# value ("pass": "..."), so PWD=/home/me, bypass=true, "tests: pass=10", {"pass": true} and 'pass': return are kept.
+# A flag's --password=<value> is left to the flag rule below. A placeholder (<pw>, {a,b}) is no value.
+_PLACEHOLDER_ANY = r"(?:<[A-Za-z][\w .-]{0,39}>|\{[\w.-]{1,30}(?:[,|][\w.-]{1,30}){1,20}\})"
+_PLACEHOLDER_END = r"(?![^\s\])|,`\"'])"
+_SECRET_KV_RE = re.compile(r"(?i)((?<![\s\"'(\[`]-)(?<![\s\"'(\[`]--)(?<!\A-)(?<!\A--)"
+                           r"(?:password|passwd|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key|accountkey"
+                           r"|auth|(?<=[_;])(?:pass|pwd)|(?<=[\"'])(?:pass|pwd)(?=\\?[\"'][ \t]{0,3}[:=][ \t]{0,3}\\?[\"'])"
+                           r"|credentials?)(?:\\?[\"'])?[ \t]{0,3}[:=][ \t]{0,3})(?!" + _PLACEHOLDER_ANY + _PLACEHOLDER_END
+                           + r")" + _SECRET_VALUE)
 # Secret forms with no key=value shape: a Kubernetes env entry (name: DB_PASSWORD, then value: ...; in YAML or
-# JSON), `aws configure set aws_secret_access_key <value>`, PowerShell's ConvertTo-SecureString "<literal>"
+# JSON; a name that ends with the secret word, as a key=value key does, so TOKEN_URL and PASSWORD_FILE are kept),
+# `aws configure set aws_secret_access_key <value>`, PowerShell's ConvertTo-SecureString "<literal>" (after its
+# -AsPlainText and -Force switches too, or after -String) and a quoted literal piped into it. A PowerShell
+# variable ($pw, $env:PW) is no literal.
 _K8S_ENV_RE = re.compile(r"(?i)(\bname[\"']?:[ \t]{0,3}[\"']?[A-Za-z0-9_]{0,40}(?:password|passwd|secret|token|api_?key"
-                         r"|access_?key|_pass|_pwd)[A-Za-z0-9_]{0,40}[\"']?[ \t]{0,3},?[ \t]{0,3}[\"']?value[\"']?:"
+                         r"|access_?key|secret_?key|_pass|_pwd)(?:_?[0-9]{1,3})?[\"']?[ \t]{0,3},?[ \t]{0,3}[\"']?value[\"']?:"
                          r"[ \t]{0,3})" + _SECRET_VALUE)
 # a key or a signature in a URL's query string (?key=..., an Azure SAS token's &sig=...)
 _URL_QUERY_KEY_RE = re.compile(r"(?i)([?&](?:key|sig|signature)=)([^&\s#\"'`]{4,})")
 _AWS_SET_RE = re.compile(r"(?i)(\baws_(?:secret_access_key|session_token)[ \t]{1,3})" + _SECRET_VALUE)
-_PS_SECURE_RE = re.compile(r"(?i)(\bConvertTo-SecureString[ \t]{1,3}(?:-String[ \t]{1,3})?)" + _SECRET_VALUE)
+_PS_SECURE_RE = re.compile(r"(?i)(\bConvertTo-SecureString(?:[ \t]{1,3}-(?:AsPlainText|Force)\b){0,2}[ \t]{1,3}"
+                           r"(?:-String[ \t]{1,3})?(?![-$]))" + _SECRET_VALUE)
+_PS_PIPED_RE = re.compile(r"(?i)()(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}')(?=[ \t]{0,3}\|[ \t]{0,3}ConvertTo-SecureString\b)")
 _AUTH_TOKEN_RE = re.compile(r"(?i)(\bauth(?:entication)?[ _-]?token[ \t]{1,3})([A-Za-z0-9._-]{8,})")
 # A command-line flag that names a secret (--password, --api-key, --db-password, -token ...): the next argument,
 # or what follows its '=', is its value, the usual form in .mcp.json args and hook commands. A --no-... flag
@@ -113,53 +124,74 @@ _SECRET_FLAG = (r"--?(?!no-)(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:password|passwd|pwd
                 r"|requirepass|masterauth|passin|passout)")
 # Between a flag and its value: spaces, '=', or a list boundary when the text quotes an argument list
 # ("--password", "<value>", also JSON-escaped: \"--password\", \"<value>\"), as a note that copies .mcp.json args
-# does, or a YAML sequence (- --password then - <value>, joined onto one line).
-_LIST_SEP = r"(?:\\?[\"'][ \t]{0,3},[ \t]{0,3}|[ \t]{1,3}-[ \t]{1,3})"
-# A flag starts after a space, a quote, '(' (a bash array, a subshell) or a backtick (a Markdown code span); not
-# after '[', where it is a usage line's placeholder ([--token TOKEN]).
-_FLAG_START = r"(?<![^\s\"'(`])"
-_SECRET_FLAG_RE = re.compile(r"(?i)(" + _FLAG_START + _SECRET_FLAG + r"(?:[ \t]{1,3}|=|" + _LIST_SEP + r"))"
-                             + _SECRET_VALUE)
+# does. In a YAML sequence joined onto one line (- --password - <value>, items quoted or not) the flag must be an
+# item itself, so help text (--password - prompts for it) keeps its words.
+_LIST_SEP = r"(?:\\?[\"'][ \t]{0,3},[ \t]{0,3})"
+_ITEM = r"(?:(?<=-[ \t])(?<![^\s]-[ \t])|(?<=-[ \t][\"'])(?<![^\s]-[ \t][\"']))"
+_YAML_SEP = r"(?:[\"'])?[ \t]{1,3}-[ \t]{1,3}"
+# A flag starts after a space, a quote, '(' (a bash array, a subshell), a backtick (a Markdown code span) or '['
+# (Go prints an argument list as [--password <value> --port 6380]; a usage line has [--token TOKEN]): the group
+# `br` marks those last two, where an ALL-CAPS word is a placeholder.
+_FLAG_AT = r"(?:(?<=[\[`])(?P<br>)|(?<![^\s\"'(]))"
+# A placeholder, not a secret: <pw>, a choice list ({basic,oauth}) and, inside a usage line's brackets or a code
+# span, an ALL-CAPS word (TOKEN, YOUR_API_KEY, USER:PASS). Nor is a value that is the next long flag (the password left to a prompt) or,
+# as openssl's -passin takes it, a source (env:NAME, file:PATH, fd:N, stdin).
+_PLACEHOLDER = r"(?:" + _PLACEHOLDER_ANY + r"|(?(br)(?-i:[A-Z][A-Z_]{1,40})|(?!)))" + _PLACEHOLDER_END
+_NOT_A_VALUE = r"(?!--[A-Za-z]|(?:env|file|fd):[^\s\"']|stdin(?![^\s\"'])|" + _PLACEHOLDER + r")"
+_SECRET_FLAG_RE = re.compile(r"(?i)((?:" + _FLAG_AT + _SECRET_FLAG + r"(?:[ \t]{1,3}|=|" + _LIST_SEP + r")|"
+                             + _ITEM + _SECRET_FLAG + _YAML_SEP + r")" + _NOT_A_VALUE + r")" + _SECRET_VALUE)
 _SECRET_FLAG_ARG_RE = re.compile(r"(?i)" + _SECRET_FLAG)
 _SECRET_FLAG_EQ_RE = re.compile(r"(?is)\A(\s*" + _SECRET_FLAG + r"=).+")  # one argument: --password=<value>
 # The password in a name:password argument (curl's -u, --user, -U and --proxy-user): a quoted one to its closing
 # quote, spaces and all, also when only the password is quoted (-u admin:'p w'); an unquoted one to the next space.
-# The name may be empty (-u :password) after a space, '=' or an opening quote, before a single ':' (not IPv6's
-# -u ::1, not Luau's -u:Dot(v)). Not a URL's scheme (-u https://...); not a Windows path to a file (python -u
-# C:\hooks\x.py runs Python unbuffered: a drive letter, a slash and a name ending in an extension, which a
-# one-letter name's password rarely has); not a date format (date -u +%H:%M), a command substitution
-# ($(id -u):$(id -g)), a shell default (${CLAUDE_PLUGIN_ROOT:-.}) or a pair whose two halves match (docker -u
-# 1000:1000, root:root), which shows nothing the name does not. An unquoted password runs on over escaped spaces.
-_USER_FLAG = (r"(" + _FLAG_START + r"(?:-[uU](?:[ \t]{0,3}|" + _LIST_SEP + r")|--(?:proxy-)?user(?:[ \t]{1,3}|=|"
-              + _LIST_SEP + r"))")
+# The name may be a shell default (${CI_USER:-ci}) or a cmd variable (%USERNAME%); it may be empty (-u :password,
+# -u:password, -u":password") before a ':' that does not start an IPv6 address (-u ::1) or Luau's method call
+# (-u:Dot(v)), and not in a slice (arr[-u:]). Not a URL's scheme (-u https://...); not a Windows path (python -u
+# C:\hooks\x.py runs Python unbuffered: a drive letter and a slash, then a name ending in an extension before a
+# space, a quote, punctuation or a shell operator, or a folder and another slash, which a one-letter name's
+# password rarely has); not a date format (date -u +%H:%M), a command substitution ($(id -u):$(id -g)), a shell
+# default that is a path (${CLAUDE_PLUGIN_ROOT:-.}/x.py) or a numeric uid:gid (docker -u 1000:1000); a name
+# repeated as its password (admin:admin) is still a password. Placeholders (-u <user>:<password>, [-u USER:PASS])
+# stay. An unquoted password runs on over escaped spaces.
+_USER_FLAG = (r"((?:" + _FLAG_AT + r"(?:-[uU](?:[ \t]{0,3}|" + _LIST_SEP + r")|--(?:proxy-)?user(?:[ \t]{1,3}|=|"
+              + _LIST_SEP + r"))|" + _ITEM + r"(?:-[uU]|--(?:proxy-)?user)" + _YAML_SEP + r")")
 _DRIVE_PATH = r"[A-Za-z]:[\\/]"
 _PATH_END = r"\.[A-Za-z0-9]{1,8}"
-_DRIVE_IN_DQ = _DRIVE_PATH + r"[^\"\n]{0,200}?" + _PATH_END + r"\""
-_DRIVE_IN_SQ = _DRIVE_PATH + r"[^'\n]{0,200}?" + _PATH_END + r"'"
-_DRIVE_BARE = _DRIVE_PATH + r"[^\s\"']{0,200}?" + _PATH_END + r"(?![^\s\"'])"
+_PATH_STOP = r"(?![^\s\"'`;|&<>)\]},.:\\])"  # after a bare path's extension: a space, a quote, punctuation, an operator
+_DIRS_BARE = _DRIVE_PATH + r"\\?[^\s\"':\\/]{1,64}[\\/]"  # C:\hooks\..., also JSON-escaped (C:\\hooks\\...)
+_DIRS_QUOTED = _DRIVE_PATH + r"\\?[^\"'\n:\\/]{1,64}[\\/]"  # "C:\Program Files\..."
+_DRIVE_IN_DQ = r"(?:" + _DRIVE_PATH + r"[^\"\n]{0,200}?" + _PATH_END + r"\\?\"|" + _DIRS_QUOTED + r")"
+_DRIVE_IN_SQ = r"(?:" + _DRIVE_PATH + r"[^'\n]{0,200}?" + _PATH_END + r"'|" + _DIRS_QUOTED + r")"
+_DRIVE_BARE = r"(?:" + _DRIVE_PATH + r"[^\s\"']{0,200}?" + _PATH_END + _PATH_STOP + r"|" + _DIRS_BARE + r")"
+_SHELL_DEFAULT = r"\$\{\w{1,64}:[-=?+][^}\s]{0,64}\}"
 
 
 def _not_a_user_password(drive, name_class):
-    return (r"(?!" + drive + r"|[+%]|\$\{\w{1,64}:[-=?+]|(?P<uid>" + name_class + r"{1,64}):(?P=uid)(?![^\s\"'])|"
+    return (r"(?!" + drive + r"|\+%|" + _SHELL_DEFAULT + r"(?!:)|(?P<uid>\d{1,10}):(?P=uid)(?![^\s\"'`])|"
             + name_class + r"{0,64}:\$\()"
-            r"(?:" + name_class + r"{1,64}|(?:(?<=[ \t=])|(?<=[ \t=,\\][\"']))(?=:[^:]))")
+            r"(?:" + _SHELL_DEFAULT + r"|" + name_class + r"{1,64}"
+            r"|(?:(?<=[ \t=])|(?<=-[uU])(?<!\[-[uU])|(?<=[ \t=,\\][\"'])|(?<=-[uU][\"'])(?<![\"']-[uU][\"']))"
+            r"(?=:(?!\w{1,64}\(|:[0-9A-Fa-f:.]{0,45}(?![^\s\"'`]))))")
 
 
+_NOT_A_PASSWORD = r"(?!//|" + _PLACEHOLDER + r")"
 _USER_PASSWORD_RES = (
-    re.compile(_USER_FLAG + r"\\?\"" + _not_a_user_password(_DRIVE_IN_DQ, r"[^\s:\"]") + r":)(?!//)([^\"\n]{1,200})(?=\")"),
-    re.compile(_USER_FLAG + r"'" + _not_a_user_password(_DRIVE_IN_SQ, r"[^\s:']") + r":)(?!//)([^'\n]{1,200})(?=')"),
+    re.compile(_USER_FLAG + r"\\?\"" + _not_a_user_password(_DRIVE_IN_DQ, r"[^\s:\"]") + r":)" + _NOT_A_PASSWORD
+               + r"([^\"\n]{1,200})(?=\")"),
+    re.compile(_USER_FLAG + r"'" + _not_a_user_password(_DRIVE_IN_SQ, r"[^\s:']") + r":)" + _NOT_A_PASSWORD
+               + r"([^'\n]{1,200})(?=')"),
     # a quote left open (or a quoted value past 200 characters): its first word
     re.compile(_USER_FLAG + r"\\?[\"']" + _not_a_user_password(r"(?:%s|%s|%s)" % (_DRIVE_IN_DQ, _DRIVE_IN_SQ, _DRIVE_BARE),
-                                                               r"[^\s:\"']") + r":)(?!//)([^\s\"']{1,200})"),
-    re.compile(_USER_FLAG + _not_a_user_password(_DRIVE_BARE, r"[^\s:\"']") + r":)(?!//)"
-               r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|\\\"[^\"\n]{1,200}\"|[\"']?(?:\\[ \t]|[^\s\"']){1,200})"),
+                                                               r"[^\s:\"']") + r":)" + _NOT_A_PASSWORD + r"([^\s\"']{1,200})"),
+    re.compile(_USER_FLAG + _not_a_user_password(_DRIVE_BARE, r"[^\s:\"']") + r":)" + _NOT_A_PASSWORD
+               + r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|\\\"[^\"\n]{1,200}\"|[\"']?(?:\\[ \t]|[^\s\"']){1,200})"),
 )
 # The same in .mcp.json args, one argument at a time: the argument after -u, -U, --user or --proxy-user keeps its
 # `name:` and loses the rest, as does a single --user=name:<rest> or -u<name>:<rest> argument.
 _USER_FLAG_ARG_RE = re.compile(r"-[uU]|--(?:proxy-)?user")
-_NOT_A_USER_ARG = (r"(?!" + _DRIVE_PATH + r".{0,200}?" + _PATH_END + r"\s*\Z|[+%]|\$\{\w{1,64}:[-=?+]"
-                   r"|(?P<uid>[^:\s]{1,64}):(?P=uid)\s*\Z"
-                   r"|[^:\s]{0,64}:\$\()(?:[^:\s]{1,64}|(?=:[^:]))")
+_NOT_A_USER_ARG = (r"(?!" + _DRIVE_PATH + r".{0,200}?" + _PATH_END + r"\s*\Z|" + _DRIVE_PATH + r"\\?[^\n:\\/]{1,64}[\\/]"
+                   r"|\+%|" + _SHELL_DEFAULT + r"(?!:)|(?P<uid>\d{1,10}):(?P=uid)\s*\Z|[^:\s]{0,64}:\$\()"
+                   r"(?:" + _SHELL_DEFAULT + r"|[^:\s]{1,64}|(?=:(?!:[0-9A-Fa-f:.]{0,45}\s*\Z)))")
 _USER_ARG_VALUE_RE = re.compile(r"(?s)\A(\s*" + _NOT_A_USER_ARG + r":)(?!//).+")
 _USER_ARG_EQ_RE = re.compile(r"(?s)\A(\s*(?:--(?:proxy-)?user=|-[uU])" + _NOT_A_USER_ARG + r":)(?!//).+")
 _EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![\w-])")
@@ -185,7 +217,7 @@ def redact(s, long_tokens=True):
     s = _PRIVATE_KEY_RE.sub("[redacted]", str(s if s is not None else ""))
     # ConvertTo-SecureString before the flag rule, which would take the cmdlet's name as -Password's value
     for rx in (_URL_PASSWORD_RE, _URL_QUERY_KEY_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _PS_SECURE_RE,
-               _K8S_ENV_RE, _AWS_SET_RE, _SECRET_KV_RE, _SECRET_FLAG_RE) + _USER_PASSWORD_RES:
+               _PS_PIPED_RE, _K8S_ENV_RE, _AWS_SET_RE, _SECRET_KV_RE, _SECRET_FLAG_RE) + _USER_PASSWORD_RES:
         s = rx.sub(lambda m: m.group(1) + "[redacted]", s)
     s = _PHONE_RE.sub("[redacted]", _EMAIL_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", s)))
     return _LONG_TOKEN_RE.sub(_long_token, s) if long_tokens else s
@@ -1430,6 +1462,7 @@ def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
         "enabled_reason": "",
         "required": False,
         "shadowed_by": None,
+        "hooks_held_by": None,
         "_default_enabled": pj.get("defaultEnabled") is not False,
         "version": text_of(pj.get("version")),
         "description": shown(pj.get("description") or extra.get("catalog_description") or ""),
@@ -1655,8 +1688,9 @@ def _resolve_name_conflicts(plugins, settings):
     in managed enabledPlugins, then an installed marketplace plugin, then a skills-dir plugin, then a synced
     one; the others are not loaded (code.claude.com/docs/en/plugins/loading.md#name-conflicts). Two marketplace
     copies both load, also when managed settings list one of them, but only one runs its hooks: the managed
-    one, which holds the name ('Hooks when two enabled plugins share a name'), so the other copy's
-    enabled_reason says so. Without a managed entry the copy loaded first holds it, which the files do not show."""
+    one, which holds the name ('Hooks when two enabled plugins share a name'), so `hooks_held_by` names it on the
+    other copy when that copy has hooks.json hooks. Without a managed entry the copy loaded first holds it, which
+    the files do not show."""
     managed = settings.managed_keys
     groups = defaultdict(list)
     for p in plugins:
@@ -1667,8 +1701,8 @@ def _resolve_name_conflicts(plugins, settings):
         winner = next(p for r, p in same if r == best)
         for r, p in same:
             if r > best and p["_rank"] == 1 and winner["_rank"] == 1:
-                p["enabled_reason"] += ("; its hooks do not run: %s, on in managed settings, holds the plugin name"
-                                        % winner["key"])
+                if p["hooks"]:
+                    p["hooks_held_by"] = winner["key"]
             elif r > best:
                 _set_state(p, False, "not loaded: Claude Code loads %s instead (same plugin name)" % winner["key"],
                            p["required"])
@@ -2752,10 +2786,11 @@ def usage_stats(events, inv, days, counters=None):
 
     enabled_plugins = [p for p in plugins if p["enabled"]]
     measurable = [p["name"] for p in enabled_plugins if invocable(p)]
-    no_signal = []
+    no_signal, seen = [], set(measurable)  # a name once, however many copies of it are on
     for p in sorted(enabled_plugins, key=lambda p: p["name"]):
-        if invocable(p) or p["name"] in per_plugin:
+        if invocable(p) or p["name"] in per_plugin or p["name"] in seen:
             continue
+        seen.add(p["name"])
         hook_events = sorted({h["event"] for h in p.get("hooks") or []})
         pc = plugin_counts.get(p["name"])
         if not hook_events:
@@ -2778,7 +2813,7 @@ def usage_stats(events, inv, days, counters=None):
         "items": sorted((finish(r) for r in per_item.values()), key=lambda r: (-r["uses"], r["id"])),
         "plugins": {k: finish(v) for k, v in sorted(per_plugin.items())},
         # enabled plugins with skills, commands, agents or MCP servers and no use in the window
-        "unused_enabled_plugins": sorted(p for p in measurable if p not in per_plugin),
+        "unused_enabled_plugins": sorted({p for p in measurable if p not in per_plugin}),
         # enabled plugins with nothing invocable (hooks only): "unused" cannot be measured for them
         "no_invocation_signal_plugins": no_signal,
         "builtin": dict(builtin.most_common()),
@@ -2901,7 +2936,7 @@ def overlap_clusters(items, threshold):
     in a cluster becomes the next center and takes them all. An entry left whose near-duplicates are all
     in clusters already leads a cluster of its own with them, so every entry with a near-duplicate is in
     a cluster with one of them. Returns (clusters, pairs)."""
-    pairs = similar_pairs(items, threshold)
+    pairs = [(s, i, j) for s, i, j in similar_pairs(items, threshold) if items[i]["id"] != items[j]["id"]]
     near = defaultdict(dict)
     for sim, i, j in pairs:
         near[i][j] = near[j][i] = sim
@@ -3026,6 +3061,7 @@ def cmd_report(ctx, a):
             "enabled_reason": p["enabled_reason"],
             "required": p["required"],
             "shadowed_by": p["shadowed_by"],
+            "hooks_held_by": p["hooks_held_by"],
             "scope": p["scope"],
             "project_path": p["project_path"],  # the repo a project or local install was made for
             "path": p["path"],
@@ -3070,8 +3106,10 @@ def cmd_report(ctx, a):
                                      "ledger", "parse_health", "counters")},
         "top_items": us["items"][:25],
         "plugins": rows,
-        "hooks": {p["name"]: p["hooks"] for p in inv["plugins"] if p["hooks"]},
-        "mcp": {p["name"]: p["mcp_servers"] for p in inv["plugins"] if p["mcp_servers"]},
+        # by plugin key, so copies of one name do not overwrite each other; without the copies whose hooks do
+        # not run (another copy holds the name) and those not loaded
+        "hooks": {p["key"]: p["hooks"] for p in inv["plugins"] if p["hooks"] and not (p["shadowed_by"] or p["hooks_held_by"])},
+        "mcp": {p["key"]: p["mcp_servers"] for p in inv["plugins"] if p["mcp_servers"] and not p["shadowed_by"]},
         "overlap_clusters": cross[:40],
         "issues": [{"id": i["id"], "issues": i["issues"]} for i in inv["items"] if i["issues"]] + inv["issues"],
         "feedback": {k: dict(v) for k, v in fb.items()},
@@ -3112,8 +3150,8 @@ def _report_view(report, inv, us, cross, names):
                 usage=dict(report["usage"], unused_enabled_plugins=unused, no_invocation_signal_plugins=no_signal),
                 top_items=[x for x in us["items"] if x["id"] in ids][:25],
                 plugins=[r for r in report["plugins"] if r["key"] in keys],
-                hooks={k: v for k, v in report["hooks"].items() if k in pnames},
-                mcp={k: v for k, v in report["mcp"].items() if k in pnames},
+                hooks={k: v for k, v in report["hooks"].items() if k in keys},
+                mcp={k: v for k, v in report["mcp"].items() if k in keys},
                 overlap_clusters=[c for c in cross if groups & set(c["plugins"])][:40],
                 issues=[x for x in report["issues"] if x["id"] in ids or x["id"] in keys],
                 feedback={k: v for k, v in report["feedback"].items() if k in ids},
@@ -3137,11 +3175,12 @@ def _print_report(ctx, a, inv, us, report, rows, fb):
         say("Showing %d of %d plugins (--plugin %s); the totals above cover them all.", len(rows), t["plugins"],
             " ".join(report["plugin_filter"]))
     print()
+    twins = _shared_names(inv["plugins"])
     print("| plugin | on | skills | cmds | agents | hooks | mcp | listing tok | uses | last used | dispatches | fb -/+ | overlaps | issues | version | updated |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
         say("| %s | %s | %d | %d | %d | %s | %d | %s | %d | %s | %s | %d/%d | %d | %d | %s | %s |",
-            r["plugin"], ("req" if r["required"] else "y") if r["enabled"] else "n", r["skills"], r["commands"], r["agents"],
+            r["key"] if r["plugin"] in twins else r["plugin"], ("req" if r["required"] else "y") if r["enabled"] else "n", r["skills"], r["commands"], r["agents"],
             ",".join(r["hook_events"]) or "-", len(r["mcp_servers"]), format(r["listing_tokens"], ","),
             r["uses"], (r["last_used"] or "-")[:10],
             "-" if r["dispatches_lifetime"] is None else format(r["dispatches_lifetime"], ","),
@@ -3150,7 +3189,8 @@ def _print_report(ctx, a, inv, us, report, rows, fb):
     print("\n## Plugin state and paths (${CLAUDE_PLUGIN_ROOT} in a plugin's hooks is its path)")
     for r in sorted(rows, key=lambda r: r["key"]):
         req = ", required by your organization" if r["required"] and "required" not in r["enabled_reason"] else ""
-        say("- %s: %s, %s%s | %s", r["key"], "on" if r["enabled"] else "off", r["enabled_reason"], req, r["path"])
+        held = "; its hooks do not run: %s holds the plugin name" % r["hooks_held_by"] if r["hooks_held_by"] else ""
+        say("- %s: %s, %s%s%s | %s", r["key"], "on" if r["enabled"] else "off", r["enabled_reason"], req, held, r["path"])
     print("\n## Hooks (run automatically)")
     print(DATA_NOTICE)
     for name, hooks in report["hooks"].items():
@@ -3210,6 +3250,11 @@ def _named(names, plugins, standalone):
     return ps, st
 
 
+def _shared_names(plugins):
+    """Plugin names that more than one origin holds: tables show those rows by key."""
+    return {n for n, c in Counter(p["name"] for p in plugins).items() if c > 1}
+
+
 def _issue_ids(ps, st):
     """Ids under which the issues of plugins `ps` and standalone entries `st` are filed (besides item ids)."""
     return {p["key"] for p in ps} | ({"project .claude/"} if any(i["origin"] == "project" for i in st) else set())
@@ -3245,9 +3290,10 @@ def cmd_inventory(ctx, a):
             say("showing %d of %d plugins and %d standalone entries (--plugin %s)", len(shown["plugins"]), len(ps),
                 len(shown["standalone"]), " ".join(sorted(set(a.plugin))))
         print("%-30s %-3s %6s %5s %6s %-34s %4s %8s  %-10s %s" % ("plugin", "on", "skills", "cmds", "agents", "hooks", "mcp", "list_tok", "version", "updated"))
+        twins = _shared_names(ps)
         for p in sorted(shown["plugins"], key=lambda p: -p["listing_tokens"]):
             say("%-30s %-3s %6d %5d %6d %-34s %4d %8s  %-10s %s",
-                clean(p["name"])[:30], ("req" if p["required"] else "y") if p["enabled"] else "n", p["counts"].get("skill", 0),
+                clean(p["key"] if p["name"] in twins else p["name"])[:30], ("req" if p["required"] else "y") if p["enabled"] else "n", p["counts"].get("skill", 0),
                 p["counts"].get("command", 0),
                 p["counts"].get("agent", 0), clean(",".join(sorted({h["event"] for h in p["hooks"]})) or "-")[:34],
                 len(p["mcp_servers"]), format(p["listing_tokens"], ","), clean(p["version"] or "-")[:10],
@@ -3358,12 +3404,18 @@ def warn_persistence(ctx):
 def cmd_paths(ctx, a):
     files = transcript_files(ctx)
     counters = claude_counters_file(ctx)
+    snapshots = ctx.state_dir / "snapshots"
+    try:  # the agent sends big output there with a shell redirect, which cannot make the folder itself
+        snapshots.mkdir(parents=True, exist_ok=True)
+    except OSError as e:  # paths still shows where everything is
+        print("skillmaster: cannot make %s: %s" % (clean(str(snapshots)), _os_why(e, snapshots)), file=sys.stderr)
     info = {
         "claude_home": str(ctx.claude_home),
         "state_dir": str(ctx.state_dir),
         "state_dir_source": ctx.state_source,
         "profile_file": str(ctx.state_dir / "profile.md"),
         "audits_dir": str(ctx.state_dir / "audits"),
+        "snapshots_dir": str(snapshots),
         "feedback_file": str(ctx.feedback_file),
         "usage_ledger": str(ctx.usage_file),
         "project_root": str(ctx.project_root),

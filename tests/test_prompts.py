@@ -697,6 +697,16 @@ class AuditTests(unittest.TestCase):
     def test_big_output_stays_in_the_state_dir(self):
         tool = norm(section(read(AGENT), "Your tool"))
         self.assertRegex(tool, r"Redirect any other big output, `--json` or text, into `snapshots/`[^.]*never[^.]*/tmp")
+        # a shell redirect cannot make the folder: `paths`, the first call, does (test_inventory_state checks it)
+        self.assertRegex(tool, r"never into /tmp[^.]*\(`paths`, which you run first, creates it")
+        self.assertIn("`snapshots_dir`", tool)
+
+    def test_a_copy_whose_hooks_do_not_run_is_left_out_of_the_hooks_pass(self):
+        # two marketplace copies of one name both load; managed settings decide which one runs its hooks
+        text = norm(read(AGENT))
+        self.assertIn("`hooks_held_by` names that copy on the other", text)
+        hooks_pass = re.search(r"5\. Hooks get their own pass\.[^\n]*", read(AGENT)).group(0)
+        self.assertIn("not a row with `shadowed_by` or `hooks_held_by`: its hooks do not run", hooks_pass)
 
 
     def test_uninstall_names_the_scope_it_was_installed_at(self):
@@ -784,7 +794,10 @@ class StateAndOutputTests(unittest.TestCase):
 
     def test_paths_listing_matches_the_cli(self):
         claim = re.search(r"`paths` shows[^\n]*", read(AGENT)).group(0)
-        self.assertNotIn("snapshots", claim)
+        for key in re.findall(r"`(\w+_\w+)`", claim):  # each key the claim names is one paths prints
+            with self.subTest(key=key):
+                self.assertIn('"%s":' % key, read(SCRIPT))
+        self.assertIn("`snapshots_dir`", claim)
 
     def test_route_reply_shape_and_profile_creation(self):
         text = read(AGENT)

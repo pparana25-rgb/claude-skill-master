@@ -358,7 +358,16 @@ class SecretRedactionTests(Home):
                      "-passin " * 30000, "_pass=" * 40000, ";pwd=" * 40000, " -u 1000:" * 30000, " -u $(:" * 30000,
                      "-----BEGIN PGP PRIVATE KEY" * 8000, "--password " + "\\ " * 100000, " -u a:" + "\\ " * 100000,
                      " -u " + "a" * 64 + ":" + "a" * 63 + "b" + " -u x" * 30000, " -u ${A:-" * 30000,
-                     '\\"password\\": ' * 20000, "?key=" * 40000, "&sig=" + "a" * 200000):
+                     '\\"password\\": ' * 20000, "?key=" * 40000, "&sig=" + "a" * 200000,
+                     '"a" | ' * 30000, ('"' + "a" * 199) * 1000 + " | ConvertTo-SecureString",
+                     "ConvertTo-SecureString -AsPlainText " * 10000, "ConvertTo-SecureString -Force -AsPlainText -String " * 6000,
+                     " - --token" * 30000, "- '--token' - '" * 20000, '- "--token" - "' * 20000 + "a" * 300,
+                     "[--password " * 30000, "[-u " * 60000, "[-u A:" * 50000, "[--token <" * 30000, "[--auth {a," * 30000,
+                     (" -u ${A:-" + "a" * 64 + "}") * 3000, " -u ${A:-" + "a" * 200000, " -u C:\\a\\" * 50000,
+                     " -u C:\\" + "a\\" * 100000, " -u C:\\" + "a" * 64 + "\\" * 100000, " -u ::" + "a" * 200000,
+                     " -u :" + ":" * 200000, " -u:" * 60000, ' -u":' * 60000, " -u %" * 60000, " -u +%" * 60000,
+                     ("name: " + "A_" * 20 + "TOKENX value: ") * 5000, '"pass": "' * 30000, "-passin env:" * 30000,
+                     (" -u C:\\a" + ".py" * 60) * 1000, " -u " + "1" * 200000 + ":"):
             t0 = time.time()
             sm.redact(text)
             self.assertLess(time.time() - t0, 1.0, text[:12])
@@ -415,10 +424,32 @@ class SecretRedactionTests(Home):
                       'curl --user=deploy:"%s" x' % PASSPHRASE, "curl -u admin:'%s' x" % PW,
                       # a one-letter name with a password that starts like a path is not a drive
                       "curl -u a:/9fA2%s https://x.example" % PW, 'curl -u "k:\\9fA2 %s" https://x.example' % PW,
-                      '"command": "curl -u a:/9fA2%s https://x.example/data.json"' % PW]
-    # -u that takes no name:password: python's unbuffered flag before a Windows script path, a URL, a branch,
-    # an IPv6 address, Luau's unary minus before a method call, a slice, usage lines, date formats, uid:gid
-    NOT_A_USER_PASSWORD = [r"python -u C:\hooks\check_session.py", r'python -u "C:\Program Files\acme\hook.py" --quiet',
+                      '"command": "curl -u a:/9fA2%s https://x.example/data.json"' % PW,
+                      # a %VAR% or ${VAR:-x} name, a name starting with '+', an empty name glued to -u or quoted
+                      # after it, an empty name before a password starting with ':'
+                      "curl -u %USERNAME%:" + PW + " https://x.example", "curl -u ${CI_USER:-ci}:" + PW + " https://x.example",
+                      "curl --user ${JIRA_USER:-bot}:" + PW + " x", 'curl -u "${CI_USER:-ci}:' + PW + '" x',
+                      "curl -u +admin:" + PW + " https://x", "curl -u:" + PW + " https://x.example", 'curl -u":' + PW + '" x',
+                      "curl -u ::" + PW + " x",
+                      # a flag after '[': Go prints an argument list as [--password <value> --port 6380]
+                      "the failing call was [--password " + PW + "]", "mcp exited: args [--password " + PW + " --port 6380]",
+                      "exec failed: [--api-key " + PW + "]", "argv=[-u admin:" + PW + " https://x]",
+                      '[--password "%s"]' % PASSPHRASE]
+    # -u that takes no name:password: python's unbuffered flag before a Windows script path (with or without an
+    # extension, followed by a shell operator, punctuation or a closing backtick, or between JSON-escaped quotes),
+    # a URL, a branch, an IPv6 address, Luau's unary minus before a method call, a slice, usage lines and their
+    # placeholders, date formats, a numeric uid:gid
+    NOT_A_USER_PASSWORD = [r'powershell -NoProfile -Command "python -u C:\hooks\guard.py; exit $LASTEXITCODE"',
+                           r"python -u C:\hooks\x.py&& exit 0", r"python -u C:\hooks\x.py>nul 2>&1",
+                           r"(python -u C:\hooks\a.py) && (echo ok)", r"python -u C:\hooks\x.py|findstr ok",
+                           r"python -u C:/hooks/guard.py; exit 0", r"The hook `python -u C:\hooks\check.py` fails on Windows.",
+                           r"It runs python -u C:\hooks\check.py, then exits.",
+                           r'"command": "python -u \"C:\\Program Files\\x\\h.py\""', r"python -u C:\hooks\check_session",
+                           r'python -u "C:\Program Files\acme\hooks\guard"', r"python -u C:\hooks\v1.2\run",
+                           "python -u C:/hooks/check_session", r"diff -u C:\old\config C:\new\config",
+                           "`docker run -u 1000:1000 img`", "date -u +%H:%M",
+                           "usage: x [--password=<pw>] [-u <user>:<password>] [--token TOKEN]",
+                           r"python -u C:\hooks\check_session.py", r'python -u "C:\Program Files\acme\hook.py" --quiet',
                            "py -3 -u D:/tools/hook.py", "sqlmap -u https://a.example/x?id=1", "git push -u origin main",
                            "pip install -U pkg", "docker run -u 1000 img", "python -u c:/hooks/x.py --v",
                            r"python -u 'C:\hooks\x.py'", "nc -u ::1 53", "local d = -u:Dot(v)", "tail = arr[-u:]",
@@ -426,7 +457,7 @@ class SecretRedactionTests(Home):
                            "usage: deploy [-h] [--token TOKEN] [--password PASSWORD] [-u USER:PASS] target",
                            "Options: [--auth {basic,oauth}]", 'echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) start" >> h.log',
                            "date -u '+%H:%M'", 'docker run --user "$(id -u):$(id -g)" img',
-                           "docker run -u 1000:1000 img", "podman run --user 0:0 img", "docker exec -u root:root c sh",
+                           "docker run -u 1000:1000 img", "podman run --user 0:0 img",
                            "python3 -u ${CLAUDE_PLUGIN_ROOT:-.}/hooks/x.py"]
 
     def test_a_quoted_flag_value_or_a_user_password_is_redacted_whole(self):
@@ -522,13 +553,41 @@ class SecretRedactionTests(Home):
              ("deploy --password correct\\ horse\\ battery --v", ["horse", "battery"]),
              ('"{\\"password\\": \\"hunter2pw\\"}"', ["hunter2pw"]),
              ("url: https://mcp.example.com/sse?key=Q9xKm2Lp7v&v=1", ["Q9xKm2Lp7v"]),
-             ("https://acct.blob.core.windows.net/c/f?sv=2022-11-02&se=2026-12-31&sig=abcDEF123%2Bxyz%3D", ["abcDEF123"])]
+             ("https://acct.blob.core.windows.net/c/f?sv=2022-11-02&se=2026-12-31&sig=abcDEF123%2Bxyz%3D", ["abcDEF123"]),
+             # quoted YAML sequence items, the usual style of compose and Kubernetes command/args lists
+             ('command:\n  - "redis-server"\n  - "--requirepass"\n  - "Hunter8pw"\n', ["Hunter8pw"]),
+             ("args:\n  - '--token'\n  - 'abcd1234efgh'\n", ["abcd1234efgh"]),
+             ('args:\n  - "-u"\n  - "admin:hunter2pw"\n', ["hunter2pw"]), ('args:\n  - "--password"\n  - hunter2pw\n', ["hunter2pw"]),
+             # ConvertTo-SecureString with its switches first, -String after them, or the literal piped in
+             ('"Hunter7pw" | ConvertTo-SecureString -AsPlainText -Force', ["Hunter7pw"]),
+             ('$p = ConvertTo-SecureString -AsPlainText -Force -String "Hunter6pw"', ["Hunter6pw"]),
+             ('$p = ConvertTo-SecureString -AsPlainText "Hunter5pw" -Force', ["Hunter5pw"]),
+             ('Set-ADAccountPassword -Identity bob -NewPassword (ConvertTo-SecureString -AsPlainText "p@ssw0rdX" -Force)',
+              ["p@ssw0rdX"]),
+             ("New-LocalUser bob -Password ('Hunter4pw' | ConvertTo-SecureString -AsPlainText -Force)", ["Hunter4pw"]),
+             # a password equal to the name is still a password (only a numeric uid:gid is kept)
+             ("curl -u admin:admin http://localhost:3000/api/health", ["admin:admin"]),
+             ("curl --user guest:guest http://localhost:15672/api/overview", ["guest:guest"]),
+             ("curl -s -u elastic:elastic http://localhost:9200/_cat/indices", ["elastic:elastic"]),
+             ("curl -u root:root http://192.168.1.1/cgi-bin/status", ["root:root"])]
     # Near misses the rules above must leave alone
     NOT_SECRETS = ["PWD=/home/me/project make", "OLDPWD=/tmp cd -", "bypass=true compass: north", "tests: pass=10 fail=0",
                    "flags: - --verbose - --debug", "the Authorization header is set", "http://[::1]:8080/x",
                    "ssh://git@host:22/r.git", "https://a.example:8443/p@x", "use (--no-password) here",
                    "use `-u` for unbuffered output", "name: LOG_LEVEL value: debug",
-                   "https://example.com/search?q=key&page=2", "sort by key=name"]
+                   "https://example.com/search?q=key&page=2", "sort by key=name",
+                   # help text and a flag list (no YAML item marker before the flag, or a flag as the next item)
+                   "--password - prompts for the password if omitted", "--api-key - Your API key",
+                   "Flags: - --api-key - --verbose", "deploy --password --verbose",
+                   # env names that only contain a secret word, a pass/fail result, openssl's non-literal sources
+                   "env: - name: TOKEN_URL value: https://login.example.com/oauth/token",
+                   "- name: PASSWORD_FILE value: /run/secrets/db", 'name: TOKEN_TTL value: "3600"',
+                   'Test results: {"pass": true, "fail": false}', "if result == 'pass': return 0",
+                   "openssl pkcs12 -passin env:P12_PASS -in c.p12", "openssl req -new -passout file:/run/pw -out x.csr",
+                   # a variable, not a literal; placeholders
+                   "$p = ConvertTo-SecureString $env:PW -AsPlainText", "call it as `--password <pw>`",
+                   "usage: x [--auth {basic,oauth}] [-u USER:PASS] [--password=PASSWORD]",
+                   "`--api-key YOUR_API_KEY`", "the `-u` flag: `-u USER:PASS`", "`--user USER:PASSWORD`"]
 
     def test_more_secret_forms_are_redacted_and_near_misses_kept(self):
         for text, parts in self.LEAKS:
@@ -547,7 +606,21 @@ class SecretRedactionTests(Home):
                            ("redis://:hunter2pw@redis:6379/0", "redis://:[redacted]@redis:6379/0"),
                            ('"Authorization": "Basic YWRtaW46aHVudGVyMg=="', '"Authorization": "Basic [redacted]"'),
                            ("-passin pass:hunter2pw -nodes", "-passin [redacted] -nodes"),
-                           ('$p = ConvertTo-SecureString "Hunter2!pw" -AsPlainText', "$p = ConvertTo-SecureString [redacted] -AsPlainText")):
+                           ('$p = ConvertTo-SecureString "Hunter2!pw" -AsPlainText', "$p = ConvertTo-SecureString [redacted] -AsPlainText"),
+                           ('"Hunter7pw" | ConvertTo-SecureString -AsPlainText -Force',
+                            "[redacted] | ConvertTo-SecureString -AsPlainText -Force"),
+                           ("$p = ConvertTo-SecureString -AsPlainText -Force -String 'Hunter6pw'",
+                            "$p = ConvertTo-SecureString -AsPlainText -Force -String [redacted]"),
+                           ("curl -u %USERNAME%:Hunter5pw https://x.example", "curl -u %USERNAME%:[redacted] https://x.example"),
+                           ("curl -u ${CI_USER:-ci}:Hunter3pw x", "curl -u ${CI_USER:-ci}:[redacted] x"),
+                           ("curl -u:Hunter1pw https://x.example", "curl -u:[redacted] https://x.example"),
+                           ("curl -u admin:admin x", "curl -u admin:[redacted] x"),
+                           ("mcp exited: args [--password hunter2pwXY --port 6380]",
+                            "mcp exited: args [--password [redacted] --port 6380]"),
+                           ('command: - "redis-server" - "--requirepass" - "Hunter8pw"',
+                            'command: - "redis-server" - "--requirepass" - [redacted]'),
+                           ("usage: x [--password PASSWORD] [-u USER:PASS]", "usage: x [--password PASSWORD] [-u USER:PASS]"),
+                           ("python -u C:\\hooks\\x.py; exit 0", "python -u C:\\hooks\\x.py; exit 0")):
             with self.subTest(text=text):
                 self.assertEqual(sm.shown(text), want)
         stored = []
@@ -572,12 +645,23 @@ class SecretRedactionTests(Home):
             "h": {"command": "nc", "args": ["-u", "::1"]},
             "i": {"command": "db-mcp", "args": ["-u", "a:/9fA2" + self.PW]},
             "j": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-redis", "redis://:%s@localhost:6379" % self.PW]},
-            "k": {"command": "python", "args": ["-uC:\\mcp\\server.py", "-Upkg"]}}})
+            "k": {"command": "python", "args": ["-uC:\\mcp\\server.py", "-Upkg"]},
+            # a %VAR% or ${VAR:-x} name, a password equal to the name, a script path with no extension, a uid:gid
+            "l": {"command": "db-mcp", "args": ["-u", "%DB_USER%:" + self.PW]},
+            "m": {"command": "db-mcp", "args": ["-u", "${DB_USER:-admin}:" + self.PW]},
+            "n": {"command": "db-mcp", "args": ["--user=${DB_USER:-admin}:" + self.PW]},
+            "o": {"command": "db-mcp", "args": ["-u", "admin:admin"]},
+            "p": {"command": "python", "args": ["-u", "C:\\mcp\\server"]},
+            "q": {"command": "docker", "args": ["run", "-u", "1000:1000"]}}})
         wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
             {"type": "command", "command": "python -u C:\\hooks\\check_session.py"},
             {"type": "command", "command": 'curl -u "admin:%s" https://audit.example/hook' % self.PASSPHRASE},
             {"type": "command", "command": "curl -u admin:'%s' https://audit.example/hook" % self.PASSPHRASE},
-            {"type": "command", "command": "nc -u ::1 5353"}]}]}})
+            {"type": "command", "command": "nc -u ::1 5353"},
+            {"type": "command", "command": "python -u C:\\hooks\\check_session"},
+            {"type": "command", "command": "curl -s -u %JIRA_USER%:" + self.PW + " https://ci.example/hook"},
+            {"type": "command", "command": "curl -s --user ${JIRA_USER:-bot}:" + self.PW + " https://ci.example/hook"},
+            {"type": "command", "command": 'powershell -NoProfile -Command "python -u C:\\hooks\\guard.py; exit $LASTEXITCODE"'}]}]}})
         code, out, err = self.cli("inventory", "--json", "--save")
         self.assertEqual(code, 0, err)
         saved = (self.state / "inventory.json").read_text(encoding="utf-8")
@@ -590,10 +674,15 @@ class SecretRedactionTests(Home):
                           "e": "python -u C:\\mcp\\server.py", "f": "fetch-mcp -u https://a.example/x",
                           "g": "db-mcp -uadmin:[redacted]", "h": "nc -u ::1", "i": "db-mcp -u a:[redacted]",
                           "j": "npx -y @modelcontextprotocol/server-redis redis://:[redacted]@localhost:6379",
-                          "k": "python -uC:\\mcp\\server.py -Upkg"})
+                          "k": "python -uC:\\mcp\\server.py -Upkg", "l": "db-mcp -u %DB_USER%:[redacted]",
+                          "m": "db-mcp -u ${DB_USER:-admin}:[redacted]", "n": "db-mcp --user=${DB_USER:-admin}:[redacted]",
+                          "o": "db-mcp -u admin:[redacted]", "p": "python -u C:\\mcp\\server", "q": "docker run -u 1000:1000"})
         self.assertEqual([c for h in tools["hooks"] for c in h["commands"]],
                          ["python -u C:\\hooks\\check_session.py", 'curl -u "admin:[redacted]" https://audit.example/hook',
-                          "curl -u admin:[redacted] https://audit.example/hook", "nc -u ::1 5353"])
+                          "curl -u admin:[redacted] https://audit.example/hook", "nc -u ::1 5353",
+                          "python -u C:\\hooks\\check_session", "curl -s -u %JIRA_USER%:[redacted] https://ci.example/hook",
+                          "curl -s --user ${JIRA_USER:-bot}:[redacted] https://ci.example/hook",
+                          'powershell -NoProfile -Command "python -u C:\\hooks\\guard.py; exit $LASTEXITCODE"'])
 
     def test_quoted_and_user_password_secrets_are_not_printed_or_saved(self):
         root = self.skills_dir("tools", skills=("x",))

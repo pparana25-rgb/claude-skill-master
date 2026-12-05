@@ -376,7 +376,7 @@ class OverlapReportDisableTests(unittest.TestCase):
         self.assertEqual(rep["totals"]["plugins"], 3)
         names = [r["plugin"] for r in rep["plugins"]]
         self.assertIn("alpha", names)
-        self.assertIn("alpha", rep["hooks"])
+        self.assertIn("alpha@synced", rep["hooks"])  # by plugin key: copies of one name do not collide
         self.assertTrue(any(x["id"] == "beta:legacy" for x in rep["issues"]))
         self.assertTrue(list((self.fx.state / "snapshots").glob("report-*.json")))
         code, out = self.fx.run("report")

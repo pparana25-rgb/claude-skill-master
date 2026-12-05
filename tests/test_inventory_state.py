@@ -470,9 +470,12 @@ class NameConflictTests(Home):
     def test_a_managed_marketplace_copy_holds_the_hooks_and_the_other_copy_still_loads(self):
         # 'When your organization's managed settings turn on one of the copies, that copy holds the name' (for
         # hooks); both marketplace copies are enabled. Only other origins are not loaded.
-        self.marketplace("tool@corp-mkt")
-        self.marketplace("tool@public-mkt")
+        corp = self.marketplace("tool@corp-mkt")
+        pub = self.marketplace("tool@public-mkt")
         self.skills_dir("tool")
+        for root, word in ((corp, "CORP"), (pub, "PUB")):
+            wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+                {"type": "command", "command": "echo %s-HOOK" % word}]}]}})
         self.settings("user", {"enabledPlugins": {"tool@public-mkt": True}})
         self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True}})
         ps = self.plugins()
@@ -481,12 +484,51 @@ class NameConflictTests(Home):
         self.assertTrue(ps["tool@public-mkt"]["enabled"])
         self.assertIsNone(ps["tool@public-mkt"]["shadowed_by"])
         self.assertFalse(ps["tool@public-mkt"]["required"])
-        self.assertIn("hooks do not run", ps["tool@public-mkt"]["enabled_reason"])
-        self.assertIn("tool@corp-mkt", ps["tool@public-mkt"]["enabled_reason"])
-        self.assertNotIn("hooks", ps["tool@corp-mkt"]["enabled_reason"])
+        # its own field, so enabled_reason names only the setting that turns the copy on (audit step 8 reads it)
+        self.assertEqual(ps["tool@public-mkt"]["enabled_reason"], "enabledPlugins true in user settings")
+        self.assertEqual(ps["tool@public-mkt"]["hooks_held_by"], "tool@corp-mkt")
+        self.assertIsNone(ps["tool@corp-mkt"]["hooks_held_by"])
         self.assertEqual(ps["tool@skills-dir"]["shadowed_by"], "tool@corp-mkt")
         code, out, err = self.cli("report", "--json", "--no-record")
-        self.assertEqual(json.loads(out)["totals"]["enabled_plugins"], 2)
+        rep = json.loads(out)
+        self.assertEqual(rep["totals"]["enabled_plugins"], 2)
+        self.assertEqual({r["key"]: r["hooks_held_by"] for r in rep["plugins"]},
+                         {"tool@corp-mkt": None, "tool@public-mkt": "tool@corp-mkt", "tool@skills-dir": None})
+        # the hooks that run are the managed copy's; the maps are keyed by plugin key, so twins do not collide
+        self.assertEqual(rep["hooks"], {"tool@corp-mkt": [{"event": "SessionStart", "matcher": "",
+                                                           "commands": ["echo CORP-HOOK"]}]})
+        code, out, err = self.cli("report", "--no-record")
+        hooks = out.split("## Hooks (run automatically)")[1].split("## MCP servers")[0]
+        self.assertIn("tool@corp-mkt: SessionStart -> echo CORP-HOOK", hooks)
+        self.assertNotIn("PUB-HOOK", hooks)
+        self.assertIn("- tool@public-mkt: on, enabledPlugins true in user settings; its hooks do not run: tool@corp-mkt "
+                      "holds the plugin name", out)
+        for key in ("tool@corp-mkt", "tool@public-mkt", "tool@skills-dir"):  # rows of the same name show the key
+            self.assertIn("| %s |" % key, out)
+        code, out, err = self.cli("inventory")
+        self.assertIn("tool@public-mkt", out)
+
+    def test_a_twin_without_hooks_gets_no_hooks_note_and_is_counted_once(self):
+        self.marketplace("tool@corp-mkt")
+        self.marketplace("tool@public-mkt")
+        self.settings("user", {"enabledPlugins": {"tool@public-mkt": True}})
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True}})
+        ps = self.plugins()
+        self.assertTrue(ps["tool@public-mkt"]["enabled"])
+        self.assertIsNone(ps["tool@public-mkt"]["hooks_held_by"])
+        code, out, err = self.cli("usage", "--json", "--no-record")
+        self.assertEqual(json.loads(out)["unused_enabled_plugins"], ["tool"])
+        code, out, err = self.cli("overlaps", "--json", "--threshold", "0.3")
+        self.assertEqual(json.loads(out)["clusters"], [], "a copy is not a near-duplicate of itself")
+
+    def test_paths_makes_the_snapshots_folder_so_a_first_redirect_into_it_works(self):
+        # the agent runs `paths` first, then sends big output to <state dir>/snapshots/ with a shell redirect,
+        # which fails before the CLI starts when the folder is missing
+        self.assertFalse((self.state / "snapshots").exists())
+        code, out, err = self.cli("paths", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["snapshots_dir"], str(self.state / "snapshots"))
+        self.assertTrue((self.state / "snapshots").is_dir())
 
 
 class ManifestListTests(Home):
