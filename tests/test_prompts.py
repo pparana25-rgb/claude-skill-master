@@ -678,11 +678,25 @@ class AuditTests(unittest.TestCase):
         self.assertRegex(audit, r"(?i)hook-only plugin can never show use[^.]*workload fit and the hooks pass")
 
     def test_org_required_plugins_stay(self):
-        audit = norm(section(read(AGENT), "audit"))
-        self.assertRegex(audit, r"(?i)organi[sz]ation requires[^.]*never[^.]*REMOVE")
-        # a `true` in managed settings marks a row required whatever its install scope; such a row gets no command
-        line = re.search(r"(?m)^ *- Terminal: .*$", section(read(AGENT), "audit")).group(0)
-        self.assertRegex(line, r"A `required` row gets no command[^.]*organization keeps it on")
+        raw = section(read(AGENT), "audit")
+        self.assertRegex(norm(raw), r"(?i)organi[sz]ation requires[^.]*never[^.]*REMOVE, REPLACE-WITH or PROJECT-OFF")
+        # a `true` in managed settings marks a row required whatever its install scope; the rule comes before the
+        # action groups, so no group (claude.ai, Terminal, Per project) gives a required row an action
+        rule = raw.find("A `required` row gets no action")
+        self.assertGreater(rule, 0)
+        self.assertLess(rule, raw.find("- claude.ai → Customize → Plugins"))
+        self.assertRegex(norm(raw[rule:]), r"^A `required` row gets no action in any group[^.]*organization keeps it on")
+        for lever in (r"1\. \*\*Remove everywhere\*\*", r"2\. \*\*Off for one project\*\*"):
+            with self.subTest(lever=lever):
+                self.assertIn("`required`", re.search(r"(?m)^ *" + lever + ".*$", read(AGENT)).group(0))
+
+    def test_profile_route_around_entries_have_a_proposed_slot(self):
+        fmt = re.search(r"(?m)^## Route-around .*$", read(AGENT)).group(0)
+        self.assertIn("[proposed] date", fmt)
+
+    def test_big_output_stays_in_the_state_dir(self):
+        tool = norm(section(read(AGENT), "Your tool"))
+        self.assertRegex(tool, r"Redirect any other big output, `--json` or text, into `snapshots/`[^.]*never[^.]*/tmp")
 
 
     def test_uninstall_names_the_scope_it_was_installed_at(self):

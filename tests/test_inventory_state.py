@@ -467,6 +467,27 @@ class NameConflictTests(Home):
         self.assertTrue(ps["b@two"]["enabled"])
         self.assertEqual(ps["tool@synced"]["shadowed_by"], "a@one")
 
+    def test_a_managed_marketplace_copy_holds_the_hooks_and_the_other_copy_still_loads(self):
+        # 'When your organization's managed settings turn on one of the copies, that copy holds the name' (for
+        # hooks); both marketplace copies are enabled. Only other origins are not loaded.
+        self.marketplace("tool@corp-mkt")
+        self.marketplace("tool@public-mkt")
+        self.skills_dir("tool")
+        self.settings("user", {"enabledPlugins": {"tool@public-mkt": True}})
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True}})
+        ps = self.plugins()
+        self.assertTrue(ps["tool@corp-mkt"]["enabled"])
+        self.assertTrue(ps["tool@corp-mkt"]["required"])
+        self.assertTrue(ps["tool@public-mkt"]["enabled"])
+        self.assertIsNone(ps["tool@public-mkt"]["shadowed_by"])
+        self.assertFalse(ps["tool@public-mkt"]["required"])
+        self.assertIn("hooks do not run", ps["tool@public-mkt"]["enabled_reason"])
+        self.assertIn("tool@corp-mkt", ps["tool@public-mkt"]["enabled_reason"])
+        self.assertNotIn("hooks", ps["tool@corp-mkt"]["enabled_reason"])
+        self.assertEqual(ps["tool@skills-dir"]["shadowed_by"], "tool@corp-mkt")
+        code, out, err = self.cli("report", "--json", "--no-record")
+        self.assertEqual(json.loads(out)["totals"]["enabled_plugins"], 2)
+
 
 class ManifestListTests(Home):
     """plugin.json `commands` and `agents` replace the default folder scan; `skills` adds to it. `agents`

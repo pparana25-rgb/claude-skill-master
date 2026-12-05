@@ -79,46 +79,89 @@ SECRET_RE = re.compile(  # token formats with a known prefix
     r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|SK[0-9a-fA-F]{32}|pat[A-Za-z0-9]{14}\.[0-9a-f]{64}"
     r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
 )
-_PRIVATE_KEY_RE = re.compile(r"-----BEGIN[A-Z ]{0,40}PRIVATE KEY-----[\s\S]*")  # drops the rest of the text
-_URL_PASSWORD_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@]{1,64}:)([^\s/@]{1,128})(?=@)")
-_AUTH_HEADER_RE = re.compile(r"(?i)(\bauthorization[ \t]{0,3}[:=][ \t]{0,3}[\"']?(?:bearer|basic|token|digest)?[ \t]{0,3})"
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN[A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*")  # drops the rest
+# a URL's user may be empty, as in redis://:password@host
+_URL_PASSWORD_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@]{0,64}:)([^\s/@]{1,128})(?=@)")
+_AUTH_HEADER_RE = re.compile(r"(?i)(\bauthorization[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?(?:bearer|basic|token|digest)?[ \t]{0,3})"
                              r"([^\s\"']{6,})")
 _BEARER_RE = re.compile(r"(?i)(\bbearer[ \t]{1,3})([A-Za-z0-9._~+/-]{16,}=*)")
-# A secret's value: a quoted one whole, spaces and all (a passphrase), however short; an unquoted one, a run of at
-# least 4 characters. The quoted forms are bounded, so a quote left open costs a bounded scan from each match
+# A secret's value: a quoted one whole, spaces and all (a passphrase), however short, also between the escaped
+# quotes of a JSON string (\"...\"); an unquoted one, a run of at least 4 characters, which may open with a quote
+# or a Markdown backtick and runs on over shell-escaped spaces (correct\ horse). The quoted forms are bounded, so a quote left open costs a bounded scan from each match
 # start; an unclosed or overlong quoted value loses its first word, as an unquoted one would.
-_SECRET_VALUE = r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[\"']?[^\s\"'`,;&]{4,})"
-_SECRET_KV_RE = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|accountkey|auth"
-                           r"|credentials?)[\"']?[ \t]{0,3}[:=][ \t]{0,3})" + _SECRET_VALUE)
+_SECRET_VALUE = r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|\\\"[^\"\n]{1,200}\"|[\"'`]?(?:\\[ \t]|[^\s\"'`,;&]){4,})"
+# `pass` and `pwd` only as the end of a longer name or a quoted key (DB_PASS, MYSQL_PWD, ;PWD=, "pass":), so
+# PWD=/home/me, bypass=true and "tests: pass=10" are kept
+_SECRET_KV_RE = re.compile(r"(?i)((?:password|passwd|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key|accountkey"
+                           r"|auth|(?<=[_;\"'])(?:pass|pwd)|credentials?)(?:\\?[\"'])?[ \t]{0,3}[:=][ \t]{0,3})" + _SECRET_VALUE)
+# Secret forms with no key=value shape: a Kubernetes env entry (name: DB_PASSWORD, then value: ...; in YAML or
+# JSON), `aws configure set aws_secret_access_key <value>`, PowerShell's ConvertTo-SecureString "<literal>"
+_K8S_ENV_RE = re.compile(r"(?i)(\bname[\"']?:[ \t]{0,3}[\"']?[A-Za-z0-9_]{0,40}(?:password|passwd|secret|token|api_?key"
+                         r"|access_?key|_pass|_pwd)[A-Za-z0-9_]{0,40}[\"']?[ \t]{0,3},?[ \t]{0,3}[\"']?value[\"']?:"
+                         r"[ \t]{0,3})" + _SECRET_VALUE)
+# a key or a signature in a URL's query string (?key=..., an Azure SAS token's &sig=...)
+_URL_QUERY_KEY_RE = re.compile(r"(?i)([?&](?:key|sig|signature)=)([^&\s#\"'`]{4,})")
+_AWS_SET_RE = re.compile(r"(?i)(\baws_(?:secret_access_key|session_token)[ \t]{1,3})" + _SECRET_VALUE)
+_PS_SECURE_RE = re.compile(r"(?i)(\bConvertTo-SecureString[ \t]{1,3}(?:-String[ \t]{1,3})?)" + _SECRET_VALUE)
 _AUTH_TOKEN_RE = re.compile(r"(?i)(\bauth(?:entication)?[ _-]?token[ \t]{1,3})([A-Za-z0-9._-]{8,})")
 # A command-line flag that names a secret (--password, --api-key, --db-password, -token ...): the next argument,
 # or what follows its '=', is its value, the usual form in .mcp.json args and hook commands. A --no-... flag
 # takes no value. A one-letter flag (mysql's -p, redis-cli's -a) is not one: most tools use those for other things.
+# The names keytool, redis and openssl glue together (-storepass, --requirepass, -passin pass:<value>) count too.
 _SECRET_FLAG = (r"--?(?!no-)(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:password|passwd|pwd|pass(?:phrase)?|secret|token"
-                r"|bearer|api[_-]?key|apikey|access[_-]?key|key|auth|credentials?)")
+                r"|bearer|api[_-]?key|apikey|access[_-]?key|key|auth|credentials?|(?:src|dest)?storepass|keypass"
+                r"|requirepass|masterauth|passin|passout)")
 # Between a flag and its value: spaces, '=', or a list boundary when the text quotes an argument list
-# ("--password", "<value>"), as a note that copies .mcp.json args does.
-_LIST_SEP = r"[\"'][ \t]{0,3},[ \t]{0,3}"
-_SECRET_FLAG_RE = re.compile(r"(?i)((?<![^\s\"'\[])" + _SECRET_FLAG + r"(?:[ \t]{1,3}|=|" + _LIST_SEP + r"))"
+# ("--password", "<value>", also JSON-escaped: \"--password\", \"<value>\"), as a note that copies .mcp.json args
+# does, or a YAML sequence (- --password then - <value>, joined onto one line).
+_LIST_SEP = r"(?:\\?[\"'][ \t]{0,3},[ \t]{0,3}|[ \t]{1,3}-[ \t]{1,3})"
+# A flag starts after a space, a quote, '(' (a bash array, a subshell) or a backtick (a Markdown code span); not
+# after '[', where it is a usage line's placeholder ([--token TOKEN]).
+_FLAG_START = r"(?<![^\s\"'(`])"
+_SECRET_FLAG_RE = re.compile(r"(?i)(" + _FLAG_START + _SECRET_FLAG + r"(?:[ \t]{1,3}|=|" + _LIST_SEP + r"))"
                              + _SECRET_VALUE)
 _SECRET_FLAG_ARG_RE = re.compile(r"(?i)" + _SECRET_FLAG)
 _SECRET_FLAG_EQ_RE = re.compile(r"(?is)\A(\s*" + _SECRET_FLAG + r"=).+")  # one argument: --password=<value>
 # The password in a name:password argument (curl's -u, --user, -U and --proxy-user): a quoted one to its closing
-# quote, spaces and all, an unquoted one to the next space. The name may be empty (-u :password). Not a URL's
-# scheme (-u https://...) and not a Windows drive path (python -u C:\hooks\x.py runs Python unbuffered).
-_USER_FLAG = (r"(?<![^\s\"'\[])((?:-[uU](?:[ \t]{0,3}|" + _LIST_SEP + r")|--(?:proxy-)?user(?:[ \t]{1,3}|=|"
+# quote, spaces and all, also when only the password is quoted (-u admin:'p w'); an unquoted one to the next space.
+# The name may be empty (-u :password) after a space, '=' or an opening quote, before a single ':' (not IPv6's
+# -u ::1, not Luau's -u:Dot(v)). Not a URL's scheme (-u https://...); not a Windows path to a file (python -u
+# C:\hooks\x.py runs Python unbuffered: a drive letter, a slash and a name ending in an extension, which a
+# one-letter name's password rarely has); not a date format (date -u +%H:%M), a command substitution
+# ($(id -u):$(id -g)), a shell default (${CLAUDE_PLUGIN_ROOT:-.}) or a pair whose two halves match (docker -u
+# 1000:1000, root:root), which shows nothing the name does not. An unquoted password runs on over escaped spaces.
+_USER_FLAG = (r"(" + _FLAG_START + r"(?:-[uU](?:[ \t]{0,3}|" + _LIST_SEP + r")|--(?:proxy-)?user(?:[ \t]{1,3}|=|"
               + _LIST_SEP + r"))")
-_NOT_A_DRIVE = r"(?![A-Za-z]:[\\/])"
+_DRIVE_PATH = r"[A-Za-z]:[\\/]"
+_PATH_END = r"\.[A-Za-z0-9]{1,8}"
+_DRIVE_IN_DQ = _DRIVE_PATH + r"[^\"\n]{0,200}?" + _PATH_END + r"\""
+_DRIVE_IN_SQ = _DRIVE_PATH + r"[^'\n]{0,200}?" + _PATH_END + r"'"
+_DRIVE_BARE = _DRIVE_PATH + r"[^\s\"']{0,200}?" + _PATH_END + r"(?![^\s\"'])"
+
+
+def _not_a_user_password(drive, name_class):
+    return (r"(?!" + drive + r"|[+%]|\$\{\w{1,64}:[-=?+]|(?P<uid>" + name_class + r"{1,64}):(?P=uid)(?![^\s\"'])|"
+            + name_class + r"{0,64}:\$\()"
+            r"(?:" + name_class + r"{1,64}|(?:(?<=[ \t=])|(?<=[ \t=,\\][\"']))(?=:[^:]))")
+
+
 _USER_PASSWORD_RES = (
-    re.compile(_USER_FLAG + r"\"" + _NOT_A_DRIVE + r"[^\s:\"]{0,64}:)(?!//)([^\"\n]{1,200})(?=\")"),
-    re.compile(_USER_FLAG + r"'" + _NOT_A_DRIVE + r"[^\s:']{0,64}:)(?!//)([^'\n]{1,200})(?=')"),
-    re.compile(_USER_FLAG + r"[\"']?" + _NOT_A_DRIVE + r"[^\s:\"']{0,64}:)(?!//)([^\s\"']{1,200})"),
+    re.compile(_USER_FLAG + r"\\?\"" + _not_a_user_password(_DRIVE_IN_DQ, r"[^\s:\"]") + r":)(?!//)([^\"\n]{1,200})(?=\")"),
+    re.compile(_USER_FLAG + r"'" + _not_a_user_password(_DRIVE_IN_SQ, r"[^\s:']") + r":)(?!//)([^'\n]{1,200})(?=')"),
+    # a quote left open (or a quoted value past 200 characters): its first word
+    re.compile(_USER_FLAG + r"\\?[\"']" + _not_a_user_password(r"(?:%s|%s|%s)" % (_DRIVE_IN_DQ, _DRIVE_IN_SQ, _DRIVE_BARE),
+                                                               r"[^\s:\"']") + r":)(?!//)([^\s\"']{1,200})"),
+    re.compile(_USER_FLAG + _not_a_user_password(_DRIVE_BARE, r"[^\s:\"']") + r":)(?!//)"
+               r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|\\\"[^\"\n]{1,200}\"|[\"']?(?:\\[ \t]|[^\s\"']){1,200})"),
 )
 # The same in .mcp.json args, one argument at a time: the argument after -u, -U, --user or --proxy-user keeps its
-# `name:` and loses the rest, as does a single --user=name:<rest> argument.
+# `name:` and loses the rest, as does a single --user=name:<rest> or -u<name>:<rest> argument.
 _USER_FLAG_ARG_RE = re.compile(r"-[uU]|--(?:proxy-)?user")
-_USER_ARG_VALUE_RE = re.compile(r"(?s)\A(\s*" + _NOT_A_DRIVE + r"[^:\s]{0,64}:)(?!//).+")
-_USER_ARG_EQ_RE = re.compile(r"(?s)\A(\s*--(?:proxy-)?user=" + _NOT_A_DRIVE + r"[^:\s]{0,64}:)(?!//).+")
+_NOT_A_USER_ARG = (r"(?!" + _DRIVE_PATH + r".{0,200}?" + _PATH_END + r"\s*\Z|[+%]|\$\{\w{1,64}:[-=?+]"
+                   r"|(?P<uid>[^:\s]{1,64}):(?P=uid)\s*\Z"
+                   r"|[^:\s]{0,64}:\$\()(?:[^:\s]{1,64}|(?=:[^:]))")
+_USER_ARG_VALUE_RE = re.compile(r"(?s)\A(\s*" + _NOT_A_USER_ARG + r":)(?!//).+")
+_USER_ARG_EQ_RE = re.compile(r"(?s)\A(\s*(?:--(?:proxy-)?user=|-[uU])" + _NOT_A_USER_ARG + r":)(?!//).+")
 _EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![\w-])")
 _PHONE_RE = re.compile(r"(?<![\w+])\+[1-9](?:[ .()-]{0,2}[0-9]){6,14}(?![0-9])")  # international form only
 _LONG_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}")
@@ -140,12 +183,16 @@ def redact(s, long_tokens=True):
     name:password`, e-mail addresses and international phone numbers, and, with `long_tokens`, opaque 32+
     character strings (not for ids, where hyphenated names would trip it)."""
     s = _PRIVATE_KEY_RE.sub("[redacted]", str(s if s is not None else ""))
-    for rx in (_URL_PASSWORD_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _SECRET_KV_RE, _SECRET_FLAG_RE) \
-            + _USER_PASSWORD_RES:
+    # ConvertTo-SecureString before the flag rule, which would take the cmdlet's name as -Password's value
+    for rx in (_URL_PASSWORD_RE, _URL_QUERY_KEY_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _PS_SECURE_RE,
+               _K8S_ENV_RE, _AWS_SET_RE, _SECRET_KV_RE, _SECRET_FLAG_RE) + _USER_PASSWORD_RES:
         s = rx.sub(lambda m: m.group(1) + "[redacted]", s)
     s = _PHONE_RE.sub("[redacted]", _EMAIL_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", s)))
     return _LONG_TOKEN_RE.sub(_long_token, s) if long_tokens else s
 CTRL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # C0 controls other than tab and line breaks, and DEL
+# Whitespace to `\s` that CTRL_RE or _HIDDEN_RE deletes: made a space first, so text is joined where it is
+# redacted and no flag is glued to its value
+_SPACE_LIKE_RE = re.compile("[\x0b\x0c\x1c-\x1f\x85]")
 # Characters that hide text from a reader or steer a terminal, removed from everything printed or stored:
 # C1 controls, every format character (soft hyphen, bidi marks, embeddings, overrides and isolates,
 # zero-width characters, the BOM, interlinear annotations, the Unicode tag block, which spells invisible
@@ -355,7 +402,7 @@ def shown(s, n=None, long_tokens=False):
     saved: secrets and personal data redacted (redact()), then on one line, cleaned and cut to `n`. Only the
     first 4 x n + 1000 characters of it on one line (MAX_FILE_CHARS when n is None) are redacted and kept:
     a hook command or a plugin.json description has no size limit of its own."""
-    s = re.sub(r"\s+", " ", _HIDDEN_RE.sub("", str(s if s is not None else ""))).strip()
+    s = re.sub(r"\s+", " ", _HIDDEN_RE.sub("", _SPACE_LIKE_RE.sub(" ", str(s if s is not None else "")))).strip()
     return one_line(redact(s[: MAX_FILE_CHARS if n is None else n * 4 + 1000], long_tokens), n)
 
 
@@ -380,7 +427,7 @@ def sanitize(s, cap, long_tokens=True):
     (redact()), at most `cap` characters. Only the first 4 x cap + 1000 characters are read. Whitespace is
     joined before redaction, as in shown(): a flag and its value split by a line break or a run of spaces
     are joined in the stored line, so they must be redacted joined."""
-    s = CTRL_RE.sub("", _HIDDEN_RE.sub("", str(s or "")[: cap * 4 + 1000]))
+    s = CTRL_RE.sub("", _HIDDEN_RE.sub("", _SPACE_LIKE_RE.sub(" ", str(s or "")[: cap * 4 + 1000])))
     return redact(re.sub(r"\s+", " ", s).strip(), long_tokens)[:cap]
 
 
@@ -1606,8 +1653,10 @@ def discover_plugins(ctx, settings):
 def _resolve_name_conflicts(plugins, settings):
     """When enabled plugins of different origins share a manifest name, Claude Code loads one: an id listed
     in managed enabledPlugins, then an installed marketplace plugin, then a skills-dir plugin, then a synced
-    one; the others are not loaded (code.claude.com/docs/en/plugins/loading.md#name-conflicts). Copies of
-    equal rank all load, e.g. two marketplace copies (only one runs its hooks)."""
+    one; the others are not loaded (code.claude.com/docs/en/plugins/loading.md#name-conflicts). Two marketplace
+    copies both load, also when managed settings list one of them, but only one runs its hooks: the managed
+    one, which holds the name ('Hooks when two enabled plugins share a name'), so the other copy's
+    enabled_reason says so. Without a managed entry the copy loaded first holds it, which the files do not show."""
     managed = settings.managed_keys
     groups = defaultdict(list)
     for p in plugins:
@@ -1617,7 +1666,10 @@ def _resolve_name_conflicts(plugins, settings):
         best = min(r for r, _ in same)
         winner = next(p for r, p in same if r == best)
         for r, p in same:
-            if r > best:
+            if r > best and p["_rank"] == 1 and winner["_rank"] == 1:
+                p["enabled_reason"] += ("; its hooks do not run: %s, on in managed settings, holds the plugin name"
+                                        % winner["key"])
+            elif r > best:
                 _set_state(p, False, "not loaded: Claude Code loads %s instead (same plugin name)" % winner["key"],
                            p["required"])
                 p["shadowed_by"] = winner["key"]
