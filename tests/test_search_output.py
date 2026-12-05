@@ -226,5 +226,98 @@ class RegexTimeTests(Home):
         self.assertEqual(sm._scalar("a#b c"), "a#b c")
 
 
+def fake(prefix, body, n):
+    """A token-shaped string, built at run time so no token-like literal sits in the source."""
+    return prefix + (body * n)[:n]
+
+
+HEX, B62 = "0123456789abcdef", "aZ3kP9qX2mW7vB4nR8tY1cL6"
+# One synthetic secret per format the redaction must catch (shapes only; none of these is a real key).
+SECRETS = [
+    fake("gh" + "p_", B62, 36), fake("gh" + "o_", B62, 36), fake("github" + "_pat_", B62, 60),
+    fake("sk" + "-ant-api03-", B62, 40), fake("sk" + "-proj-", B62, 40), fake("sk" + "-", B62, 40),
+    fake("sk" + "_live_", B62, 24), fake("rk" + "_live_", B62, 24), fake("wh" + "sec_", B62, 32),
+    fake("AK" + "IA", "ABCDEFGHIJKLMNOP", 16), fake("AS" + "IA", "QRSTUVWXYZ234567", 16),
+    "aws_secret_access_key = " + fake("", "wJalrXUtnFEMI/K7MDENG/bPxRfiCY", 40),
+    fake("xo" + "xb-", "1234-5678-", 40), fake("xo" + "xe-", "1-", 30), fake("xa" + "pp-", "1-A0-", 30),
+    "https://hooks.slack" + ".com/services/" + fake("T", "0AB1", 10) + "/" + fake("B", "9CD8", 10) + "/" + fake("", B62, 24),
+    fake("GOC" + "SPX-", B62, 28), fake("ya" + "29.", B62, 60), fake("AI" + "za", B62, 35),
+    "Authorization: Bearer " + "eyJ" + fake("", B62, 30) + ".eyJ" + fake("", B62, 40) + "." + fake("", B62, 43),
+    "Authorization: Basic " + fake("", "dXNlcjpwYXNz", 24), "curl -H 'Authorization: token " + fake("", B62, 30) + "'",
+    "-----BEGIN RSA PRIVATE KEY-----\n" + fake("MII", B62, 64) + "\n-----END RSA PRIVATE KEY-----",
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n" + fake("b3Bl", B62, 64) + "\n-----END OPENSSH PRIVATE KEY-----",
+    "postgres://admin:" + fake("Pw", B62, 14) + "@db.example.invalid:5432/app", "password=" + fake("hunter", "2x", 10),
+    "api_key: " + fake("", B62, 24), "client_secret=" + fake("", B62, 24),
+    fake("hf" + "_", B62, 34), fake("np" + "m_", B62, 36), fake("py" + "pi-AgEI", B62, 60), fake("gl" + "pat-", B62, 20),
+    fake("da" + "pi", HEX, 32), "auth token " + fake("", HEX, 32), fake("S" + "K", HEX, 32),
+    fake("S" + "G.", B62, 22) + "." + fake("", B62, 43), fake("pa" + "t", B62, 14) + "." + fake("", HEX, 64),
+    fake("fi" + "gd_", B62, 40), "DefaultEndpointsProtocol=https;AccountKey=" + fake("", B62, 64) + "==;",
+    "mail me at jane.doe+skills@example.com", "call +1 (555) 010-4477 or +44 20 7946 0958",
+]
+SECRET_CORES = [x for x in [
+    fake("", B62, 30), fake("", B62, 24), fake("", HEX, 32), fake("Pw", B62, 14), fake("hunter", "2x", 10),
+    "jane.doe+skills@example.com", "010-4477", "7946 0958", "wJalrXUtnFEMI"]]
+KEEP = ["v1.2.3 on 2026-12-04, commit 1a2b3c4d, alpha:test-driven-development",
+        "twilio-developer-kit@synced and agentic-council:FP&A, see https://code.claude.com/docs/en/skills.md",
+        "/root/.claude/skills/synced/f8040eb4-1234-4cde-9abc-0123456789ab/pdf/SKILL.md line 235",
+        "the token budget is 8,000 chars; basic functionality works; bearer tokens rotate"]
+
+
+class SecretRedactionTests(Home):
+    def note(self, text):
+        code, out, err = self.cli("feedback", "add", "--skill", "none", "--verdict", "missing", "--note", text,
+                                  "--task", text)
+        self.assertEqual(code, 0, err)
+        rec = sm.read_jsonl(self.state / "feedback.jsonl")[-1]
+        return rec["note"], rec["task"]
+
+    def test_known_token_formats_and_personal_data_are_redacted(self):
+        for secret in SECRETS:
+            with self.subTest(secret=secret[:24]):
+                red = sm.sanitize("failed with " + secret + " then", 4000)
+                self.assertIn("[redacted]", red)
+                for core in SECRET_CORES:
+                    self.assertNotIn(core, red)
+
+    def test_ordinary_text_is_kept(self):
+        for text in KEEP:
+            self.assertEqual(sm.sanitize(text, 4000), text)
+
+    def test_note_and_task_are_redacted_in_the_ledger(self):
+        note, task = self.note("twilio-send-message failed with auth token " + fake("", HEX, 32))
+        self.assertEqual(note, "twilio-send-message failed with auth token [redacted]")
+        self.assertEqual(task, note[:200])
+
+    def test_a_private_key_drops_the_rest_of_the_note(self):
+        note, task = self.note("before -----BEGIN PRIVATE KEY----- " + fake("MII", B62, 200) + " tail")
+        self.assertEqual(note, "before [redacted]")
+
+    def test_redaction_is_linear_on_adversarial_input(self):
+        for text in ("sk-" * 70000, "a" * 200000, "a@" * 100000, "a." * 100000 + "@", "+1" * 100000,
+                     "password=" * 25000, "eyJa." * 40000, "x://a:" * 40000, ("A1" * 20 + "-") * 4000,
+                     "Authorization: " * 15000, "-" * 200000, "_" * 200000):
+            t0 = time.time()
+            sm.redact(text)
+            self.assertLess(time.time() - t0, 1.0, text[:12])
+
+    def test_saved_and_printed_inventory_hold_no_secrets(self):
+        root = self.synced("leaky", skills=("s",))
+        token = fake("gh" + "p_", B62, 36)
+        wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "notify --token=%s --to ops@example.com" % token}]}]}})
+        wj(root / ".mcp.json", {"mcpServers": {"db": {"type": "http", "url": "https://u:%s@mcp.example.invalid/sse"
+                                                      % fake("Pw", B62, 14)}}})
+        for argv in (("inventory", "--json", "--save"), ("report", "--no-record", "--json", "--save"),
+                     ("report", "--no-record"), ("inventory",)):
+            code, out, err = self.cli(*argv)
+            self.assertEqual(code, 0, err)
+            saved = [p.read_text(encoding="utf-8") for p in [self.state / "inventory.json"]
+                     + list((self.state / "snapshots").glob("*.json")) if p.exists()]
+            for text in [out] + saved:
+                for secret in (token, fake("Pw", B62, 14), "ops@example.com"):
+                    self.assertNotIn(secret, text, argv)
+        self.assertIn("[redacted]", json.dumps(self.inv()["plugins"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,10 +58,49 @@ BUILTIN_SKILLS = frozenset(
 LEGACY_MODEL_RE = re.compile(
     r"\bclaude-(?:instant(?:-v?1(?:\.\d)?)?|2(?:\.[01])?|3(?:-[57])?-(?:opus|sonnet|haiku)(?:-\d{8}|-latest)?|v1)\b"
 )
-SECRET_RE = re.compile(
-    r"\b(sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|AKIA[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})\b"
+# Secret redaction (redact()). Every pattern runs in linear time: a literal prefix, bounded repeats, or a
+# lookbehind that starts a match only where a run begins (an unanchored `\b...{32,}` was quadratic).
+SECRET_RE = re.compile(  # token formats with a known prefix
+    r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9+/=]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|xox[a-z]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|hooks\.slack\.com/services/[A-Za-z0-9/_-]+"
+    r"|AIza[0-9A-Za-z_-]{30,}|GOCSPX-[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9_.-]{20,}|hf_[A-Za-z0-9]{20,}"
+    r"|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|figd_[A-Za-z0-9_-]{20,}|dapi[0-9a-f]{32}(?:-[0-9]+)?"
+    r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|SK[0-9a-fA-F]{32}|pat[A-Za-z0-9]{14}\.[0-9a-f]{64}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
 )
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN[A-Z ]{0,40}PRIVATE KEY-----[\s\S]*")  # drops the rest of the text
+_URL_PASSWORD_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@]{1,64}:)([^\s/@]{1,128})(?=@)")
+_AUTH_HEADER_RE = re.compile(r"(?i)(\bauthorization[ \t]{0,3}[:=][ \t]{0,3}[\"']?(?:bearer|basic|token|digest)?[ \t]{0,3})"
+                             r"([^\s\"']{6,})")
+_BEARER_RE = re.compile(r"(?i)(\bbearer[ \t]{1,3})([A-Za-z0-9._~+/-]{16,}=*)")
+_SECRET_KV_RE = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|accountkey|auth"
+                           r"|credentials?)[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?)([^\s\"'`,;&]{4,})")
+_AUTH_TOKEN_RE = re.compile(r"(?i)(\bauth(?:entication)?[ _-]?token[ \t]{1,3})([A-Za-z0-9._-]{8,})")
+_EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![\w-])")
+_PHONE_RE = re.compile(r"(?<![\w+])\+[1-9](?:[ .()-]{0,2}[0-9]){6,14}(?![0-9])")  # international form only
+_LONG_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}")
+
+
+def _long_token(m):
+    """A 32+ character run that mixes letters and digits and has a 16+ character stretch without - or _
+    looks like a key or hash; hyphenated names and UUIDs do not."""
+    t = m.group()
+    opaque = any(c.isdigit() for c in t) and any(c.isalpha() for c in t) and \
+        max(len(x) for x in re.split(r"[-_]", t)) >= 16
+    return "[redacted]" if opaque else t
+
+
+def redact(s, long_tokens=True):
+    """`s` with secrets and personal data replaced by [redacted]: known token formats, private keys (and
+    all text after one), passwords in URLs, authorization headers, `password=`/`token:`-style values,
+    e-mail addresses and international phone numbers, and, with `long_tokens`, opaque 32+ character
+    strings (not for ids, where hyphenated names would trip it)."""
+    s = _PRIVATE_KEY_RE.sub("[redacted]", str(s if s is not None else ""))
+    for rx in (_URL_PASSWORD_RE, _AUTH_HEADER_RE, _BEARER_RE, _AUTH_TOKEN_RE, _SECRET_KV_RE):
+        s = rx.sub(lambda m: m.group(1) + "[redacted]", s)
+    s = _PHONE_RE.sub("[redacted]", _EMAIL_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", s)))
+    return _LONG_TOKEN_RE.sub(_long_token, s) if long_tokens else s
 CTRL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # C0 controls other than tab and line breaks, and DEL
 # Characters that hide text from a reader or steer a terminal, removed from everything printed or stored:
 # C1 controls, every format character (soft hyphen, bidi marks, embeddings, overrides and isolates,
@@ -202,6 +241,12 @@ def say(fmt, *args):
     print(fmt % tuple(a if isinstance(a, (int, float)) else clean(a) for a in args))
 
 
+def shown(s, n=None, long_tokens=False):
+    """Free text from an installed file (a description, a hook command, an MCP target) as it is printed and
+    saved: secrets and personal data redacted (redact()), then on one line, cleaned and cut to `n`."""
+    return one_line(redact(s, long_tokens), n)
+
+
 def one_line(s, n=None):
     """`s` on one line, cleaned (see clean()) and cut to `n` characters."""
     s = clean(re.sub(r"\s+", " ", _HIDDEN_RE.sub("", str(s if s is not None else ""))).strip())
@@ -218,10 +263,11 @@ def text_of(v):
     return str(v)
 
 
-def sanitize(s, cap):
-    """A ledger field: hidden characters and controls removed, secrets redacted, one line, at most `cap`."""
-    s = CTRL_RE.sub("", _HIDDEN_RE.sub("", str(s or "")))
-    s = SECRET_RE.sub("[redacted]", s)
+def sanitize(s, cap, long_tokens=True):
+    """A ledger field: hidden characters and controls removed, secrets and personal data redacted
+    (redact()), one line, at most `cap` characters. Only the first 4 x cap + 1000 characters are read."""
+    s = CTRL_RE.sub("", _HIDDEN_RE.sub("", str(s or "")[: cap * 4 + 1000]))
+    s = redact(s, long_tokens)
     return re.sub(r"\s+", " ", s).strip()[:cap]
 
 
@@ -799,12 +845,12 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
     if alt and alt != primary:
         aliases.append((prefix + ":" + alt) if prefix else alt)
     raw_desc = description if isinstance(description, str) and description.strip() else text_of(fm.get("description"))
-    desc = one_line(raw_desc)
+    desc = shown(raw_desc)
     if not desc and kind == "command":
         first = next((x for x in body.splitlines() if x.strip() and not x.lstrip().startswith("#")), "")
-        desc = one_line(first, 200)
+        desc = shown(first, 200)
     raw_when = text_of(fm.get("when_to_use") or fm.get("when-to-use"))
-    when = one_line(raw_when)
+    when = shown(raw_when)
     model_invocable = fm.get("disable-model-invocation") is not True
     try:
         st = path.stat()
@@ -922,7 +968,7 @@ def _plugin_hooks(root, pj, issues=None):
                     if isinstance(h, dict):
                         c = h.get("command") or h.get("prompt") or h.get("url") or h.get("type") or ""
                         raw.append(text_of(c))
-                        cmds.append(one_line(c, 240))
+                        cmds.append(shown(c, 240, long_tokens=True))
                 out.append({"event": event, "matcher": text_of(g.get("matcher")), "commands": cmds})
     _flag_hidden(issues, ("hooks", [h["event"] for h in out] + [h["matcher"] for h in out], False), ("hooks", raw, True))
     return out
@@ -947,7 +993,7 @@ def _plugin_mcp(root, pj, issues=None):
             servers[name] = {
                 "name": name,
                 "type": cfg.get("type") or ("http" if cfg.get("url") else "stdio"),
-                "target": one_line(target, 200),
+                "target": shown(target, 200, long_tokens=True),
             }
             raw.append(target)
     ms = list(servers.values())
@@ -1025,7 +1071,7 @@ def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
         "shadowed_by": None,
         "_default_enabled": pj.get("defaultEnabled") is not False,
         "version": text_of(pj.get("version")),
-        "description": one_line(pj.get("description") or extra.get("catalog_description") or ""),
+        "description": shown(pj.get("description") or extra.get("catalog_description") or ""),
         "path": str(root),
         "updated_at": extra.get("updated_at"),
         "marketplace": extra.get("marketplace"),
@@ -1584,6 +1630,8 @@ def cmd_feedback(ctx, a):
         recs = [r for r in recs if (parse_ts(r.get("ts")) or cut) >= cut]
     if a.skill:
         recs = [r for r in recs if str(r.get("skill", "")).lower() == a.skill.lower()]
+    # records written before the current redaction rules are redacted when shown (the ledger is append-only)
+    recs = [dict(r, **{k: redact(r[k]) for k in ("note", "task", "agent") if isinstance(r.get(k), str)}) for r in recs]
     if a.action == "list":
         if a.json:
             print(json.dumps(clean_data(recs), indent=2, ensure_ascii=False))
