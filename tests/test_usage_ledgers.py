@@ -573,5 +573,57 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([i["id"] for i in self.h.usage("--no-record")["items"]], ["alpha:tdd"])
 
 
+# --------------------------------------------------------------------------- bundled skills
+
+class BundledSkillTests(unittest.TestCase):
+    """correctness:6: a bare bundled-skill name means Claude Code's own skill, not a plugin namesake."""
+
+    def setUp(self):
+        self.h = Home()
+        self.h.plugin("engineering", skills=("code-review", "debug", "deploy"))
+        synced = self.h.home / "skills" / "synced" / "acct"
+        wj(synced / "manifest.json", {"skills": [{"skillId": "pptx", "name": "pptx", "source": "anthropic-example"}]})
+        wt(synced / "pptx" / "SKILL.md", "---\nname: pptx\ndescription: Decks\n---\n# P\n")
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def test_bare_bundled_names_count_as_builtin_not_the_plugin(self):
+        self.h.transcript([
+            tool_use("Skill", {"skill": "code-review"}, ago(1)),
+            user_text(slash("code-review"), ago(1, minutes=1)),
+            user_text(slash("debug"), ago(1, minutes=2)),
+            tool_use("Skill", {"skill": "engineering:code-review"}, ago(1, minutes=3)),
+            tool_use("Skill", {"skill": "pptx"}, ago(1, minutes=4)),    # bare claude.ai skill: still resolves
+            tool_use("Skill", {"skill": "deploy"}, ago(1, minutes=5)),  # bare, not bundled: still the plugin's
+        ])
+        st = self.h.usage()
+        items = {r["id"]: r for r in st["items"]}
+        self.assertEqual((items["engineering:code-review"]["uses"], items["engineering:code-review"]["user"]), (1, 0))
+        self.assertNotIn("engineering:debug", items)
+        self.assertEqual((st["builtin"].get("skill:code-review"), st["builtin"].get("skill:debug")), (2, 1))
+        self.assertEqual(items["anthropic-skills:pptx"]["uses"], 1)
+        self.assertEqual(items["engineering:deploy"]["uses"], 1)
+
+    def test_a_plugin_used_only_through_bundled_names_stays_unused(self):
+        self.h.transcript([tool_use("Skill", {"skill": "code-review"}, ago(1)), user_text(slash("debug"), ago(1, minutes=1))])
+        self.assertIn("engineering", self.h.usage()["unused_enabled_plugins"])
+
+    def test_a_personal_skill_with_a_bundled_name_keeps_its_uses(self):
+        wt(self.h.home / "skills" / "code-review" / "SKILL.md", "---\nname: code-review\ndescription: Mine\n---\n# R\n")
+        self.h.transcript([user_text(slash("code-review"), ago(1)), tool_use("Skill", {"skill": "code-review"}, ago(1, minutes=1))])
+        st = self.h.usage()
+        self.assertEqual({r["id"]: r["uses"] for r in st["items"]}, {"code-review": 2})
+        self.assertNotIn("skill:code-review", st["builtin"])
+
+    def test_feedback_on_a_bundled_skill_is_not_rewritten_to_the_plugin(self):
+        code, out, err = self.h.run("feedback", "add", "--skill", "code-review", "--verdict", "wrong", "--note", "missed a bug")
+        self.assertEqual(code, 0, err)
+        self.assertIn("bundled Claude Code skill", out)
+        self.assertNotIn("warning", out)
+        self.h.run("feedback", "add", "--skill", "engineering:code-review", "--verdict", "helpful")
+        self.assertEqual([r["skill"] for r in sm.read_jsonl(self.h.feedback)], ["code-review", "engineering:code-review"])
+
+
 if __name__ == "__main__":
     unittest.main()

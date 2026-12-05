@@ -48,7 +48,8 @@ BUILTIN_COMMANDS = frozenset(
 # Skills bundled inside Claude Code (not on disk); usage of these is reported as built-in, not unresolved.
 BUILTIN_SKILLS = frozenset(
     """claude-api code-review dataviz fewer-permission-prompts init keybindings-help loop plugin-authoring run
-    security-review simplify update-config workflow-authoring statusline review""".split()
+    security-review simplify update-config workflow-authoring statusline review
+    batch checkup debug doctor run-skill-generator verify""".split()
 )
 LEGACY_MODEL_RE = re.compile(
     r"\bclaude-(?:instant(?:-v?1(?:\.\d)?)?|2(?:\.[01])?|3(?:-[57])?-(?:opus|sonnet|haiku)(?:-\d{8}|-latest)?|v1)\b"
@@ -988,12 +989,17 @@ def build_resolver(items):
             exact.setdefault(nm.lower(), it["id"])
             bare[nm.split(":")[-1].lower()].add(it["id"])
 
-    def resolve(name):
+    def resolve(name, kind=None):
         name = (name or "").strip().lstrip("/")
         if name in exact:
             return exact[name], "exact"
         if name.lower() in exact:
             return exact[name.lower()], "exact"
+        # A bare bundled-skill name is Claude Code's own skill: a plugin skill answers to its bare name
+        # only "unless another command already uses that name". A personal or project skill with that
+        # name was an exact match above and still wins. Agent types are a separate namespace.
+        if kind in (None, "skill") and ":" not in name and name.lower() in BUILTIN_SKILLS:
+            return None, "builtin"
         cands = bare.get(name.split(":")[-1].lower(), set())
         if len(cands) == 1:
             return next(iter(cands)), "bare"
@@ -1038,10 +1044,11 @@ def cmd_feedback(ctx, a):
         note = sanitize(sys.stdin.read() if a.stdin else (a.note or ""), 600)
         if not note and verdict != "helpful":
             die("a note is required: say what you tried, what went wrong, what was missing")
-        known = None
+        known, bundled = None, False
         if skill != "none":
             sid, how = build_resolver(build_inventory(ctx)["items"])(skill)
-            known = bool(sid)
+            bundled = how == "builtin"  # stored as given, never rewritten to a plugin namesake
+            known = bool(sid) or bundled
             if sid:
                 skill = sid
         rec = {
@@ -1058,6 +1065,8 @@ def cmd_feedback(ctx, a):
         rec["id"] = hashlib.sha1(json.dumps(rec, sort_keys=True).encode("utf-8")).hexdigest()[:10]
         append_jsonl(ctx.feedback_file, [rec])
         warn = "" if known in (None, True) else " (warning: skill not found in inventory; logged as given)"
+        if bundled:
+            warn = " (bundled Claude Code skill)"
         print("logged %s: %s %s -> %s%s" % (rec["id"], skill, verdict, ctx.feedback_file, warn))
         return 0
     fstats = {}
@@ -1418,8 +1427,8 @@ def usage_stats(events, inv, days):
         if kind == "skill" and e.get("source") == "user" and name in BUILTIN_COMMANDS:
             builtin["command:" + name] += 1
             continue
-        sid, _how = resolve(name)
-        if not sid and kind == "skill" and name in BUILTIN_SKILLS:
+        sid, how = resolve(name, kind)
+        if not sid and kind == "skill" and how == "builtin":
             builtin["skill:" + name] += 1
             continue
         if not sid:
