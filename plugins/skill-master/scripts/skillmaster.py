@@ -62,13 +62,28 @@ SECRET_RE = re.compile(
     r"\b(sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})\b"
 )
-CTRL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+CTRL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # C0 controls other than tab and line breaks, and DEL
+# Characters that hide text from a reader or steer a terminal, removed from everything printed or stored:
+# C1 controls, every format character (soft hyphen, bidi marks, embeddings, overrides and isolates,
+# zero-width characters, the BOM, interlinear annotations, the Unicode tag block, which spells invisible
+# ASCII), variation selectors, invisible fillers and private-use characters. Lone surrogates stay: they
+# stand for undecodable bytes in a POSIX file name, and the UTF-8 output stream prints them as '?'.
+_HIDDEN_RE = re.compile(
+    "[\x80-\x9f\xad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5"
+    "\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ue000-\uf8ff\ufe00-\ufe0f"
+    "\ufeff\uffa0\ufff9-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3"
+    "\U0001d173-\U0001d17a\U000e0000-\U000e007f\U000e0100-\U000e01ef\U000f0000-\U0010ffff]"
+)
+# C0 controls, DEL and the Unicode line and paragraph separators: printed escaped, so quoted text cannot
+# start a line of its own or move the cursor.
+_ESCAPE_RE = re.compile("[\x00-\x1f\x7f\u2028\u2029]")
+_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 
 # --------------------------------------------------------------------------- utils
 
 def die(msg, code=2):
-    print("skillmaster: " + msg, file=sys.stderr)
+    print("skillmaster: " + clean(msg), file=sys.stderr)
     sys.exit(code)
 
 
@@ -152,8 +167,41 @@ def as_list(v):
     return list(v) if isinstance(v, (list, tuple)) else [v]
 
 
+def _escape(m):
+    c = m.group()
+    return _ESCAPES.get(c) or ("\\x%02x" % ord(c) if ord(c) < 0x100 else "\\u%04x" % ord(c))
+
+
+def clean(s):
+    """Text from plugin files, settings, ledgers or transcripts, safe to print: hidden characters
+    (_HIDDEN_RE) removed, and controls and line breaks shown escaped (a newline as \\n, ESC as \\x1b),
+    so a quoted name can neither forge a line of output nor drive the terminal."""
+    return _ESCAPE_RE.sub(_escape, _HIDDEN_RE.sub("", str(s if s is not None else "")))
+
+
+def clean_data(obj):
+    """clean() applied to every key and string of a JSON-ready object, before it is printed or saved."""
+    if isinstance(obj, dict):
+        return {clean(k) if isinstance(k, str) else k: clean_data(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [clean_data(x) for x in obj]
+    return clean(obj) if isinstance(obj, str) else obj
+
+
+def _hidden_in(s, text=False):
+    """Whether clean() would change `s`. In free text (`text`), tabs and line breaks are ordinary."""
+    s = str(s if s is not None else "")
+    return bool(_HIDDEN_RE.search(s) or (CTRL_RE if text else _ESCAPE_RE).search(s))
+
+
+def say(fmt, *args):
+    """print() a line that quotes untrusted text: every argument except a number goes through clean()."""
+    print(fmt % tuple(a if isinstance(a, (int, float)) else clean(a) for a in args))
+
+
 def one_line(s, n=None):
-    s = re.sub(r"\s+", " ", str(s if s is not None else "")).strip()
+    """`s` on one line, cleaned (see clean()) and cut to `n` characters."""
+    s = clean(re.sub(r"\s+", " ", _HIDDEN_RE.sub("", str(s if s is not None else ""))).strip())
     return s if n is None or len(s) <= n else s[: max(0, n - 3)].rstrip() + "..."
 
 
@@ -168,7 +216,8 @@ def text_of(v):
 
 
 def sanitize(s, cap):
-    s = CTRL_RE.sub("", str(s or ""))
+    """A ledger field: hidden characters and controls removed, secrets redacted, one line, at most `cap`."""
+    s = CTRL_RE.sub("", _HIDDEN_RE.sub("", str(s or "")))
     s = SECRET_RE.sub("[redacted]", s)
     return re.sub(r"\s+", " ", s).strip()[:cap]
 
@@ -665,6 +714,15 @@ def _issues(path, body, desc, plugin_root):
     return issues
 
 
+def _flag_hidden(issues, *parts):
+    """Add a hidden-characters issue naming each (label, strings, is_free_text) part that holds characters
+    clean() removes or escapes: a sign of text written to hide from, or to forge lines for, a reader."""
+    bad = list(dict.fromkeys(label for label, vals, text in parts if any(_hidden_in(v, text) for v in vals)))
+    if bad:
+        issues.insert(0, "hidden-characters in the %s: control or invisible characters, printed escaped or removed"
+                      % " and ".join(bad))
+
+
 def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub=(), plugin_root=None,
               name=None, text=None, description=None, desc_cap=LISTING_DESC_CAP):
     """One skill, command or agent. `name`, `text` and `description` come from a plugin.json commands map:
@@ -683,12 +741,13 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
     aliases = []
     if alt and alt != primary:
         aliases.append((prefix + ":" + alt) if prefix else alt)
-    desc = one_line(description if isinstance(description, str) and description.strip()
-                    else text_of(fm.get("description")))
+    raw_desc = description if isinstance(description, str) and description.strip() else text_of(fm.get("description"))
+    desc = one_line(raw_desc)
     if not desc and kind == "command":
         first = next((x for x in body.splitlines() if x.strip() and not x.lstrip().startswith("#")), "")
         desc = one_line(first, 200)
-    when = one_line(text_of(fm.get("when_to_use") or fm.get("when-to-use")))
+    raw_when = text_of(fm.get("when_to_use") or fm.get("when-to-use"))
+    when = one_line(raw_when)
     model_invocable = fm.get("disable-model-invocation") is not True
     try:
         st = path.stat()
@@ -706,6 +765,7 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
         text_chars, cap = len(desc) + (3 + len(when) if when else 0), desc_cap
         listing_chars, cut = len(sid) + min(text_chars, cap), model_invocable and text_chars > cap
     issues = _issues(path, body, desc, plugin_root)
+    _flag_hidden(issues, ("name", [sid] + aliases, False), ("description", [raw_desc, raw_when], True))
     if cut and desc:
         issues.insert(0, "description-cut: %d chars > %d%s" % (
             text_chars, cap, " (description + when_to_use)" if (when and kind != "agent") else ""))
@@ -789,7 +849,7 @@ def _plugin_hooks(root, pj, issues=None):
             if key not in seen and p.is_file():
                 seen.add(key)
                 sources.append(_component_json(p, root, _HOOKS_BOM, issues))
-    out = []
+    out, raw = [], []
     for src in sources:
         if not isinstance(src, dict):
             continue
@@ -804,14 +864,16 @@ def _plugin_hooks(root, pj, issues=None):
                 for h in as_list(g.get("hooks")):
                     if isinstance(h, dict):
                         c = h.get("command") or h.get("prompt") or h.get("url") or h.get("type") or ""
+                        raw.append(text_of(c))
                         cmds.append(one_line(c, 240))
                 out.append({"event": event, "matcher": text_of(g.get("matcher")), "commands": cmds})
+    _flag_hidden(issues, ("hooks", [h["event"] for h in out] + [h["matcher"] for h in out], False), ("hooks", raw, True))
     return out
 
 
 def _plugin_mcp(root, pj, issues=None):
     issues = [] if issues is None else issues
-    servers = {}
+    servers, raw = {}, []
     sources = [_component_json(root / ".mcp.json", root, _MCP_BOM, issues)]
     for s in as_list(pj.get("mcpServers")):
         sources.append(_component_json(_resolve_rel(root, s), root, _MCP_BOM, issues) if isinstance(s, str) else s)
@@ -830,7 +892,10 @@ def _plugin_mcp(root, pj, issues=None):
                 "type": cfg.get("type") or ("http" if cfg.get("url") else "stdio"),
                 "target": one_line(target, 200),
             }
-    return list(servers.values())
+            raw.append(target)
+    ms = list(servers.values())
+    _flag_hidden(issues, ("MCP servers", [m["name"] for m in ms] + [m["type"] for m in ms], False), ("MCP servers", raw, True))
+    return ms
 
 
 def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
@@ -891,6 +956,8 @@ def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
             for f in _md_files(p):
                 add(f, "agent", p)
     hooks, mcp = _plugin_hooks(root, pj, issues), _plugin_mcp(root, pj, issues)
+    _flag_hidden(issues, ("name and version", [name, text_of(pj.get("version"))], False),
+                 ("description", [text_of(pj.get("description"))], True))
     return {
         "name": name,
         "key": key,
@@ -1452,7 +1519,7 @@ def cmd_feedback(ctx, a):
         rec["id"] = hashlib.sha1(json.dumps(rec, sort_keys=True).encode("utf-8")).hexdigest()[:10]
         append_jsonl(ctx.feedback_file, [rec])
         warn = "" if known in (None, True) else " (warning: skill not found in inventory; logged as given)"
-        print("logged %s: %s %s -> %s%s" % (rec["id"], skill, verdict, ctx.feedback_file, warn))
+        say("logged %s: %s %s -> %s%s", rec["id"], skill, verdict, ctx.feedback_file, warn)
         return 0
     recs = load_feedback(ctx)
     if a.since:
@@ -1462,14 +1529,14 @@ def cmd_feedback(ctx, a):
         recs = [r for r in recs if str(r.get("skill", "")).lower() == a.skill.lower()]
     if a.action == "list":
         if a.json:
-            print(json.dumps(recs, indent=2, ensure_ascii=False))
+            print(json.dumps(clean_data(recs), indent=2, ensure_ascii=False))
             return 0
         print(DATA_NOTICE)
         if not recs:
-            print("no feedback recorded (%s)" % ctx.feedback_file)
+            say("no feedback recorded (%s)", ctx.feedback_file)
         for r in recs:
-            print("%s  %-9s %-45s [%s] %s" % (
-                str(r.get("ts", ""))[:10], r.get("verdict"), r.get("skill"), r.get("agent"), one_line(r.get("note"), 300)))
+            say("%s  %-9s %-45s [%s] %s",
+                str(r.get("ts", ""))[:10], r.get("verdict"), r.get("skill"), r.get("agent"), one_line(r.get("note"), 300))
         return 0
     # summary
     agg = defaultdict(lambda: {"verdicts": Counter(), "last": "", "last_note": ""})
@@ -1480,15 +1547,15 @@ def cmd_feedback(ctx, a):
             s["last"], s["last_note"] = str(r.get("ts", "")), one_line(r.get("note"), 200)
     rows = sorted(agg.items(), key=lambda kv: (-sum(v for k, v in kv[1]["verdicts"].items() if k in NEGATIVE), kv[0]))
     if a.json:
-        print(json.dumps({k: {"verdicts": dict(v["verdicts"]), "last": v["last"], "last_note": v["last_note"]}
-                          for k, v in rows}, indent=2, ensure_ascii=False))
+        print(json.dumps(clean_data({k: {"verdicts": dict(v["verdicts"]), "last": v["last"], "last_note": v["last_note"]}
+                                     for k, v in rows}), indent=2, ensure_ascii=False))
         return 0
     print(DATA_NOTICE)
     if not rows:
-        print("no feedback recorded (%s)" % ctx.feedback_file)
+        say("no feedback recorded (%s)", ctx.feedback_file)
     for k, v in rows:
         neg = sum(c for vk, c in v["verdicts"].items() if vk in NEGATIVE)
-        print("%-45s neg=%d %s | last %s: %s" % (k, neg, dict(v["verdicts"]), v["last"][:10], v["last_note"]))
+        say("%-45s neg=%d %s | last %s: %s", k, neg, dict(v["verdicts"]), v["last"][:10], v["last_note"])
     return 0
 
 
@@ -1679,30 +1746,31 @@ def cmd_usage(ctx, a):
     st = usage_stats(events, inv, a.days)
     st["ledger"] = {"path": str(ctx.usage_file), "events": len(events), "added_now": added, "recorded": not a.no_record}
     if a.json:
-        print(json.dumps(st, indent=2, ensure_ascii=False))
+        print(json.dumps(clean_data(dict(st, notice=DATA_NOTICE)), indent=2, ensure_ascii=False))
         return 0
-    print("Usage, last %d days: %d sessions. Evidence spans %s .. %s. Ledger: %d events (+%d now) at %s" % (
+    print(DATA_NOTICE)
+    say("Usage, last %d days: %d sessions. Evidence spans %s .. %s. Ledger: %d events (+%d now) at %s",
         a.days, st["window_sessions"], (st["evidence_from"] or "-")[:10], (st["evidence_to"] or "-")[:10],
-        len(events), added, ctx.usage_file))
+        len(events), added, ctx.usage_file)
     if st["evidence_from"]:
         span_days = (parse_ts(st["evidence_to"]) - parse_ts(st["evidence_from"])).days
         if span_days < min(a.days, 14):
             print("NOTE: only %d day(s) of history - 'unused' is weak evidence. Local machines keep ~30 days of transcripts." % span_days)
     print("\nTop skills/agents/commands:")
     for r in st["items"][: a.top]:
-        print("  %4d  %-50s user %d / model %d, %d sessions, last %s" % (
-            r["uses"], r["id"], r["user"], r["model"], r["sessions"], (r["last"] or "")[:10]))
+        say("  %4d  %-50s user %d / model %d, %d sessions, last %s",
+            r["uses"], r["id"], r["user"], r["model"], r["sessions"], (r["last"] or "")[:10])
     if not st["items"]:
         print("  (none)")
     print("\nPlugins used (skills+agents+MCP calls):")
     for k, v in sorted(st["plugins"].items(), key=lambda kv: -kv[1]["uses"]):
-        print("  %4d  %-28s mcp %d, last %s" % (v["uses"], k, v.get("mcp_calls", 0), (v["last"] or "")[:10]))
-    print("\nEnabled plugins with NO recorded use in window (%d): %s" % (
-        len(st["unused_enabled_plugins"]), ", ".join(st["unused_enabled_plugins"]) or "-"))
+        say("  %4d  %-28s mcp %d, last %s", v["uses"], k, v.get("mcp_calls", 0), (v["last"] or "")[:10])
+    say("\nEnabled plugins with NO recorded use in window (%d): %s",
+        len(st["unused_enabled_plugins"]), ", ".join(st["unused_enabled_plugins"]) or "-")
     if st["builtin"]:
-        print("\nBuilt-ins (not inventoried): " + ", ".join("%s x%d" % kv for kv in st["builtin"].items()))
+        say("\nBuilt-ins (not inventoried): %s", ", ".join("%s x%d" % kv for kv in st["builtin"].items()))
     if st["unresolved"]:
-        print("Unresolved names: " + ", ".join("%s x%d" % kv for kv in st["unresolved"].items()))
+        say("Unresolved names: %s", ", ".join("%s x%d" % kv for kv in st["unresolved"].items()))
     return 0
 
 
@@ -1784,14 +1852,16 @@ def cmd_overlaps(ctx, a):
     if a.cross_plugin:
         clusters = [c for c in clusters if c["cross_plugin"]]
     if a.json:
-        print(json.dumps({"threshold": a.threshold, "clusters": clusters, "pairs": pairs[:300]}, indent=2))
+        print(json.dumps(clean_data({"threshold": a.threshold, "clusters": clusters, "pairs": pairs[:300],
+                                     "notice": DATA_NOTICE}), indent=2))
         return 0
+    print(DATA_NOTICE)
     print("%d clusters at similarity >= %.2f over %d enabled %s entries%s" % (
         len(clusters), a.threshold, len(items), a.kind, " (cross-plugin only)" if a.cross_plugin else ""))
     for n, c in enumerate(clusters[: a.top], 1):
-        print("%2d. sim %.2f  [%s]" % (n, c["max_similarity"], ", ".join(c["plugins"])))
+        say("%2d. sim %.2f  [%s]", n, c["max_similarity"], ", ".join(c["plugins"]))
         for m in c["members"]:
-            print("      " + m)
+            say("      %s", m)
     return 0
 
 
@@ -1878,7 +1948,9 @@ def cmd_report(ctx, a):
         "issues": [{"id": i["id"], "issues": i["issues"]} for i in inv["items"] if i["issues"]] + inv["issues"],
         "feedback": {k: dict(v) for k, v in fb.items()},
         "standalone": [{"id": i["id"], "origin": i["origin"], "kind": i["kind"]} for i in inv["standalone"]],
+        "notice": DATA_NOTICE,
     }
+    report = clean_data(report)
     if a.save:
         snap = ctx.state_dir / "snapshots" / ("report-" + inv["generated"][:10] + ".json")
         atomic_write(snap, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
@@ -1887,46 +1959,47 @@ def cmd_report(ctx, a):
         return 0
     t = totals
     print("# Skill set report - %s" % inv["generated"])
+    print(DATA_NOTICE)
     print("%d plugins (%d enabled) | %d skills, %d commands, %d agents | ~%s listing tokens if every description were shown" % (
         t["plugins"], t["enabled_plugins"], t["skills"], t["commands"], t["agents"], format(t["listing_tokens_enabled"], ",")))
     print(_budget_line(inv["listing_budget"]))
-    print("Usage evidence: %d-day window, %d sessions, history %s .. %s | state: %s" % (
-        a.days, us["window_sessions"], (us["evidence_from"] or "-")[:10], (us["evidence_to"] or "-")[:10], ctx.state_dir))
+    say("Usage evidence: %d-day window, %d sessions, history %s .. %s | state: %s",
+        a.days, us["window_sessions"], (us["evidence_from"] or "-")[:10], (us["evidence_to"] or "-")[:10], ctx.state_dir)
     print()
     print("| plugin | on | skills | cmds | agents | hooks | mcp | listing tok | uses | last used | fb -/+ | overlaps | issues | version | updated |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print("| %s | %s | %d | %d | %d | %s | %d | %s | %d | %s | %d/%d | %d | %d | %s | %s |" % (
+        say("| %s | %s | %d | %d | %d | %s | %d | %s | %d | %s | %d/%d | %d | %d | %s | %s |",
             r["plugin"], ("req" if r["required"] else "y") if r["enabled"] else "n", r["skills"], r["commands"], r["agents"],
             ",".join(r["hook_events"]) or "-", len(r["mcp_servers"]), format(r["listing_tokens"], ","),
             r["uses"], (r["last_used"] or "-")[:10], r["feedback_negative"], r["feedback_positive"],
-            len(r["overlap_partners"]), r["issues"], r["version"] or "-", (r["updated_at"] or "-")[:10]))
+            len(r["overlap_partners"]), r["issues"], r["version"] or "-", (r["updated_at"] or "-")[:10])
     print("\n## Plugin state and paths (${CLAUDE_PLUGIN_ROOT} in a plugin's hooks is its path)")
     for r in sorted(rows, key=lambda r: r["key"]):
         req = ", required by your organization" if r["required"] and "required" not in r["enabled_reason"] else ""
-        print("- %s: %s, %s%s | %s" % (r["key"], "on" if r["enabled"] else "off", r["enabled_reason"], req, r["path"]))
+        say("- %s: %s, %s%s | %s", r["key"], "on" if r["enabled"] else "off", r["enabled_reason"], req, r["path"])
     print("\n## Hooks (run automatically)")
     print(DATA_NOTICE)
     for name, hooks in report["hooks"].items():
         for h in hooks:
-            print("- %s: %s%s -> %s" % (name, h["event"], ("(" + h["matcher"] + ")") if h["matcher"] else "",
-                                        " ; ".join(c for c in h["commands"] if c)[:240]))
+            say("- %s: %s%s -> %s", name, h["event"], ("(" + h["matcher"] + ")") if h["matcher"] else "",
+                " ; ".join(c for c in h["commands"] if c)[:240])
     print("\n## MCP servers")
     for name, ms in report["mcp"].items():
-        print("- %s: %s" % (name, "; ".join("%s (%s %s)" % (m["name"], m["type"], m["target"]) for m in ms)))
+        say("- %s: %s", name, "; ".join("%s (%s %s)" % (m["name"], m["type"], m["target"]) for m in ms))
     print("\n## Cross-plugin overlap clusters (similarity >= %.2f)" % a.threshold)
     for n, c in enumerate(report["overlap_clusters"][:25], 1):
-        print("%d. %.2f %s" % (n, c["max_similarity"], " | ".join(c["members"])))
+        say("%d. %.2f %s", n, c["max_similarity"], " | ".join(c["members"]))
     print("\n## Unused enabled plugins in window (%d)" % len(us["unused_enabled_plugins"]))
-    print(", ".join(us["unused_enabled_plugins"]) or "-")
+    say("%s", ", ".join(us["unused_enabled_plugins"]) or "-")
     print("\n## Issues (%d entries)" % len(report["issues"]))
     for x in report["issues"][:60]:
-        print("- %s: %s" % (x["id"], "; ".join(x["issues"])))
+        say("- %s: %s", x["id"], "; ".join(x["issues"]))
     if fb:
         print("\n## Feedback")
         print(DATA_NOTICE)
         for k, v in sorted(fb.items(), key=lambda kv: -sum(c for vk, c in kv[1].items() if vk in NEGATIVE)):
-            print("- %s: %s" % (k, dict(v)))
+            say("- %s: %s", k, dict(v))
     return 0
 
 
@@ -1934,31 +2007,34 @@ def cmd_report(ctx, a):
 
 def cmd_inventory(ctx, a):
     inv = build_inventory(ctx)
-    if a.save:
-        atomic_write(ctx.state_dir / "inventory.json", json.dumps(strip_private(inv), indent=2, ensure_ascii=False) + "\n")
-    if a.json:
-        print(json.dumps(strip_private(inv), indent=2, ensure_ascii=False))
-        return 0
+    if a.save or a.json:
+        data = clean_data(dict(strip_private(inv), notice=DATA_NOTICE))
+        if a.save:
+            atomic_write(ctx.state_dir / "inventory.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        if a.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
     ps = inv["plugins"]
     kinds = Counter(i["kind"] for i in inv["items"])
+    print(DATA_NOTICE)
     print("%d plugins (%d enabled) | %d skills | %d commands | %d agents | %d standalone (claude.ai/user/project)" % (
         len(ps), sum(p["enabled"] for p in ps), kinds["skill"], kinds["command"], kinds["agent"], len(inv["standalone"])))
     print("est. listing tokens (enabled): %s" % format(sum(i["listing_tokens"] for i in inv["items"] if i["enabled"]), ","))
     print(_budget_line(inv["listing_budget"]))
     print("%-30s %-3s %6s %5s %6s %-34s %4s %8s  %-10s %s" % ("plugin", "on", "skills", "cmds", "agents", "hooks", "mcp", "list_tok", "version", "updated"))
     for p in sorted(ps, key=lambda p: -p["listing_tokens"]):
-        print("%-30s %-3s %6d %5d %6d %-34s %4d %8s  %-10s %s" % (
-            p["name"][:30], ("req" if p["required"] else "y") if p["enabled"] else "n", p["counts"].get("skill", 0),
+        say("%-30s %-3s %6d %5d %6d %-34s %4d %8s  %-10s %s",
+            clean(p["name"])[:30], ("req" if p["required"] else "y") if p["enabled"] else "n", p["counts"].get("skill", 0),
             p["counts"].get("command", 0),
-            p["counts"].get("agent", 0), (",".join(sorted({h["event"] for h in p["hooks"]})) or "-")[:34],
-            len(p["mcp_servers"]), format(p["listing_tokens"], ","), (p["version"] or "-")[:10], (p["updated_at"] or "-")[:10]))
+            p["counts"].get("agent", 0), clean(",".join(sorted({h["event"] for h in p["hooks"]})) or "-")[:34],
+            len(p["mcp_servers"]), format(p["listing_tokens"], ","), clean(p["version"] or "-")[:10],
+            clean(p["updated_at"] or "-")[:10])
     if inv["standalone"]:
-        print("standalone: " + ", ".join("%s(%s)" % (i["id"], i["origin"]) for i in inv["standalone"]))
+        say("standalone: %s", ", ".join("%s(%s)" % (i["id"], i["origin"]) for i in inv["standalone"]))
     if a.items:
-        print(DATA_NOTICE)
         for i in inv["items"]:
-            print("%-55s %-7s %-6s %4d tok  %s" % (i["id"], i["kind"], "on" if i["enabled"] else "off",
-                                                  i["listing_tokens"], one_line(i["description"], 110)))
+            say("%-55s %-7s %-6s %4d tok  %s", i["id"], i["kind"], "on" if i["enabled"] else "off",
+                i["listing_tokens"], one_line(i["description"], 110))
     return 0
 
 
@@ -1981,7 +2057,8 @@ def cmd_search(ctx, a):
             "issues": it["issues"], "feedback": dict(fb.get(it["id"], {})), "path": it["path"],
         })
     if a.json:
-        print(json.dumps({"query": query, "pool": len(pool), "results": rows}, indent=2, ensure_ascii=False))
+        print(json.dumps(clean_data({"query": query, "pool": len(pool), "results": rows, "notice": DATA_NOTICE}),
+                         indent=2, ensure_ascii=False))
         return 0
     print(DATA_NOTICE)
     if not rows:
@@ -1997,13 +2074,13 @@ def cmd_search(ctx, a):
             flags.append("issues: " + "; ".join(r["issues"]))
         if not r["enabled"]:
             flags.append("DISABLED")
-        print("%d. %s  [%s, %s, score %.1f = %d%% of top]%s" % (
+        say("%d. %s  [%s, %s, score %.1f = %d%% of top]%s",
             n, r["id"], r["kind"], r["origin"], r["score"], round(100 * r["score"] / top),
-            ("  !! " + " | ".join(flags)) if flags else ""))
+            ("  !! " + " | ".join(flags)) if flags else "")
         print("   " + one_line(r["description"] or "(no description)", 260))
         if r["when_to_use"]:
             print("   when: " + one_line(r["when_to_use"], 200))
-        print("   matched: %s | %s" % (", ".join(r["matched"]), r["path"]))
+        say("   matched: %s | %s", ", ".join(r["matched"]), r["path"])
     return 0
 
 
@@ -2026,15 +2103,15 @@ def cmd_paths(ctx, a):
         "script": str(Path(__file__).resolve()),
     }
     if a.json:
-        print(json.dumps(info, indent=2))
+        print(json.dumps(clean_data(info), indent=2))
         return 0
     for k, v in info.items():
         if isinstance(v, dict):
             print("%s:" % k)
             for kk, vv in v.items():
-                print("  %-70s %s" % (kk, "exists" if vv else "-"))
+                say("  %-70s %s", kk, "exists" if vv else "-")
         else:
-            print("%-20s %s" % (k + ":", v))
+            say("%-20s %s", k + ":", v)
     if ctx.state_source == "default" and str(ctx.claude_home).startswith("/root"):
         print("note: state dir is inside this container; it is lost when a cloud container is recycled. "
               "Attach the claude-skill-master repo (registry/) or set SKILL_MASTER_HOME to keep it.")
@@ -2155,7 +2232,7 @@ def cmd_project_disable(ctx, a):
             ep[k] = False
             changed = True
     if not changed:  # write nothing, not even a reformatted copy
-        print("no change: %s already %s in %s" % (", ".join(a.plugins), "unset" if a.revert else "off", target))
+        say("no change: %s already %s in %s", ", ".join(a.plugins), "unset" if a.revert else "off", target)
         return 0
     if ep:
         data["enabledPlugins"] = ep
@@ -2166,7 +2243,7 @@ def cmd_project_disable(ctx, a):
     after += "\n" if before.endswith("\n") or not before else ""
     diff = "".join(difflib.unified_diff(_diff_lines(before), _diff_lines(after),
                                         str(target) + " (before)", str(target) + " (after)"))
-    print(diff or "no change")
+    print("\n".join(clean(x) for x in diff.split("\n")) if diff else "no change")  # the file's text is quoted
     if not diff:
         return 0
     if a.apply:
@@ -2175,9 +2252,9 @@ def cmd_project_disable(ctx, a):
                 die("%s changed while this ran; nothing written. Run it again." % target)
             atomic_write(target, after, shared=True)
         if _in_git_worktree(proj):
-            print("written: %s  (commit it so every environment, cloud included, picks it up)" % target)
+            say("written: %s  (commit it so every environment, cloud included, picks it up)", target)
         else:
-            print("written: %s  (not in a git repo, so only sessions on this machine see it)" % target)
+            say("written: %s  (not in a git repo, so only sessions on this machine see it)", target)
     else:
         print("dry run - nothing written. Re-run with --apply to write.")
     return 0
