@@ -584,10 +584,11 @@ class SymlinkedFileTests(unittest.TestCase):
         self.assertTrue(try_symlink(target, link, is_dir), link)
 
     def test_plugin_files_linked_outside_the_plugin_are_skipped_and_reported(self):
+        # agents/, not commands/: alpha's manifest lists its commands, so Claude Code skips commands/
         w(self.p1 / "docs" / "real.md", "---\ndescription: Linked inside the plugin\n---\nBody\n")
-        self.link(self.secret, self.p1 / "commands" / "setup.md")
+        self.link(self.secret, self.p1 / "agents" / "setup.md")
         self.link(self.outside / "skill", self.p1 / "skills" / "linked", is_dir=True)
-        self.link(Path("..") / "docs" / "real.md", self.p1 / "commands" / "alias.md")
+        self.link(Path("..") / "docs" / "real.md", self.p1 / "agents" / "alias.md")
         (self.p1 / ".mcp.json").unlink()
         self.link(self.outside / "claude.json", self.p1 / ".mcp.json")
         code, out = self.fx.run("inventory", "--json", "--save")
@@ -601,10 +602,10 @@ class SymlinkedFileTests(unittest.TestCase):
         alpha = {p["name"]: p for p in inv["plugins"]}["alpha"]
         self.assertEqual(alpha["mcp_servers"], [])
         issues = " ".join(alpha["issues"])
-        for rel in ("commands/setup.md", "skills/linked/SKILL.md", ".mcp.json"):
+        for rel in ("agents/setup.md", "skills/linked/SKILL.md", ".mcp.json"):
             self.assertIn(rel, issues)
         code, out = self.fx.run("report", "--no-record")
-        self.assertIn("commands/setup.md", out)
+        self.assertIn("agents/setup.md", out)
         self.assertNotIn(self.TOKEN, out)
 
     def test_project_files_linked_outside_the_project_are_skipped_and_reported(self):

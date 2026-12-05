@@ -441,5 +441,65 @@ class NameConflictTests(Home):
         self.assertEqual(ps["tool@synced"]["shadowed_by"], "a@one")
 
 
+class ManifestListTests(Home):
+    """plugin.json `commands` and `agents` replace the default folder scan; `skills` adds to it. `agents`
+    takes .md files only, and a listed agent loads without subfolder names. `commands` also takes an object
+    map of command name to a source file or inline content (plugins/manifest-reference.md, 'How each key
+    combines with its default location' and 'commands'; plugins/components.md, 'Agents')."""
+
+    def test_listed_commands_and_agents_replace_the_default_folders(self):
+        root = self.skills_dir("demo", manifest={"commands": ["./commands/a.md"],
+                                                 "agents": ["./agents/x.md", "./agents"]})
+        for n in ("a", "b"):
+            w(root / "commands" / (n + ".md"), skill("Deploy kubernetes command " + n))
+        for n in ("x", "y"):
+            w(root / "agents" / (n + ".md"), skill("Deploy kubernetes agent " + n))
+        self.assertEqual({i for i in self.items() if i.startswith("demo:")}, {"demo:s", "demo:a", "demo:x"},
+                         "a directory in `agents` is not accepted")
+        self.assertNotIn("demo:b", self.search("deploy", "kubernetes"))
+
+    def test_listed_skills_add_to_the_default_folder(self):
+        root = self.skills_dir("demo", manifest={"skills": ["./extra"]})
+        w(root / "extra" / "more" / "SKILL.md", skill("More things"))
+        self.assertTrue({"demo:s", "demo:more"} <= set(self.items()))
+
+    def test_a_listed_agent_loads_without_subfolder_names(self):
+        root = self.skills_dir("demo", manifest={"agents": "./custom/review/security.md"})
+        w(root / "custom" / "review" / "security.md", skill("Reviews security"))
+        w(root / "agents" / "review" / "other.md", skill("Not loaded"))
+        ids = set(self.items())
+        self.assertIn("demo:security", ids)
+        self.assertNotIn("demo:review:other", ids)
+
+    def test_the_commands_object_map(self):
+        root = self.skills_dir("demo", manifest={"commands": {
+            "status": {"source": "./cmds/st.md", "argumentHint": "[env]"},
+            "about": {"content": "Explain what this plugin provides.", "description": "Summarize the plugin"},
+            "broken": {"argumentHint": "[x]"}}})
+        w(root / "cmds" / "st.md", skill("Show deploy status"))
+        w(root / "commands" / "old.md", skill("Not loaded"))
+        items = self.items()
+        self.assertEqual(items["demo:status"]["description"], "Show deploy status")
+        self.assertEqual(items["demo:status"]["path"], str(root / "cmds" / "st.md"))
+        self.assertEqual((items["demo:about"]["kind"], items["demo:about"]["description"]),
+                         ("command", "Summarize the plugin"))
+        self.assertGreater(items["demo:about"]["listing_tokens"], 0)
+        self.assertNotIn("demo:old", items)
+        self.assertNotIn("demo:broken", items, "an entry needs source or content")
+        self.assertIn("demo:about", self.search("summarize", "plugin"))
+
+
+class FrontmatterTests(Home):
+    def test_a_skill_without_frontmatter_is_still_listed(self):
+        # Claude Code takes a missing description from the body's first line (skills.md, frontmatter
+        # reference), and `claude plugin validate` lists such a skill, so it stays in the search pool.
+        root = self.skills_dir("demo")
+        w(root / "skills" / "nofm" / "SKILL.md", "# Agent connect\n\nBuild a FastAPI rate limiter.\n")
+        it = self.items()["demo:nofm"]
+        self.assertTrue(it["enabled"])
+        self.assertTrue(it["model_invocable"])
+        self.assertIn("demo:nofm", self.search("fastapi", "rate", "limiter"))
+
+
 if __name__ == "__main__":
     unittest.main()

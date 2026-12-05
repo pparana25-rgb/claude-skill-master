@@ -574,9 +574,13 @@ def _resolve_rel(root, p):
     return q if q.is_absolute() else root / q
 
 
-def _component_paths(root, spec, default):
+def _component_paths(root, spec, default, replaces=False):
+    """The paths to scan for one component kind. A plugin.json `skills` key adds to the default folder;
+    `commands` and `agents` replace it (code.claude.com/docs/en/plugins/manifest-reference.md, 'How each
+    key combines with its default location')."""
+    base = [] if (replaces and spec is not None) else [root / default]
     seen, out = set(), []
-    for p in [root / default] + [_resolve_rel(root, s) for s in as_list(spec) if isinstance(s, str)]:
+    for p in base + [_resolve_rel(root, s) for s in as_list(spec) if isinstance(s, str)]:
         try:
             key = str(p.resolve())
         except OSError:
@@ -634,10 +638,14 @@ def _issues(path, body, desc, plugin_root):
     return issues
 
 
-def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub=(), plugin_root=None):
-    text = read_text(path)
+def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub=(), plugin_root=None,
+              name=None, text=None, description=None):
+    """One skill, command or agent. `name`, `text` and `description` come from a plugin.json commands map:
+    the map key names the command, `content` is its text when it has no file, and `description` is shown."""
+    inline = text is not None
+    text = read_text(path) if text is None else text
     fm, body = parse_frontmatter(text)
-    file_name = path.parent.name if kind == "skill" else path.stem
+    file_name = name or (path.parent.name if kind == "skill" else path.stem)
     fm_name = text_of(fm.get("name")).strip()
     if kind == "agent":
         primary, alt = (fm_name or file_name), file_name
@@ -648,7 +656,8 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
     aliases = []
     if alt and alt != primary:
         aliases.append((prefix + ":" + alt) if prefix else alt)
-    desc = one_line(text_of(fm.get("description")))
+    desc = one_line(description if isinstance(description, str) and description.strip()
+                    else text_of(fm.get("description")))
     if not desc and kind == "command":
         first = next((x for x in body.splitlines() if x.strip() and not x.lstrip().startswith("#")), "")
         desc = one_line(first, 200)
@@ -659,6 +668,8 @@ def make_item(path, kind, ns=None, plugin=None, origin="user", enabled=True, sub
         size, mtime = st.st_size, iso(dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc))
     except OSError:
         size, mtime = len(text), None
+    if inline:
+        size = len(text.encode("utf-8"))
     listing_chars = len(sid) + min(len(desc) + len(when), LISTING_DESC_CAP)
     item = {
         "id": sid,
@@ -813,12 +824,32 @@ def load_plugin(root, origin, extra):
     for p in _component_paths(root, pj.get("skills"), "skills"):
         for f in _skill_files(p):
             add(f, "skill", p)
-    for p in _component_paths(root, pj.get("commands"), "commands"):
+    cmds = pj.get("commands")
+    for p in _component_paths(root, cmds, "commands", replaces=True):  # a map lists no paths to scan
         for f in _md_files(p):
             add(f, "command", p)
-    for p in _component_paths(root, pj.get("agents"), "agents"):
-        for f in _md_files(p):
-            add(f, "agent", p)
+    for cname, spec in sorted(cmds.items()) if isinstance(cmds, dict) else ():
+        # the object map: each key is a command name, with a `source` file or inline `content`
+        # (code.claude.com/docs/en/plugins/manifest-reference.md#commands)
+        if not isinstance(spec, dict):
+            continue
+        desc = spec.get("description")
+        if isinstance(spec.get("source"), str) and "content" not in spec:
+            f = _resolve_rel(root, spec["source"])
+            if f.is_file() and not _outside(f, root, issues, "plugin"):
+                items.append(make_item(f, "command", ns=name, plugin=name, origin=origin, enabled=enabled,
+                                       plugin_root=root, name=str(cname), description=desc))
+        elif isinstance(spec.get("content"), str) and "source" not in spec:
+            items.append(make_item(root / ".claude-plugin" / "plugin.json", "command", ns=name, plugin=name,
+                                   origin=origin, enabled=enabled, plugin_root=root, name=str(cname),
+                                   text=spec["content"], description=desc))
+    # a listed agent must be an .md file (directories are not accepted) and loads without subfolder names
+    # (code.claude.com/docs/en/plugins/components.md#organize-agents-in-subfolders)
+    agents = pj.get("agents")
+    for p in _component_paths(root, agents, "agents", replaces=True):
+        if agents is None or (p.suffix == ".md" and p.is_file()):
+            for f in _md_files(p):
+                add(f, "agent", p)
     hooks, mcp = _plugin_hooks(root, pj, issues), _plugin_mcp(root, pj, issues)
     return {
         "name": name,
