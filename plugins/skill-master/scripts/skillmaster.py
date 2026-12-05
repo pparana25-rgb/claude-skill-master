@@ -437,10 +437,10 @@ def resolve_state_dir(explicit, claude_home):
     env = os.environ.get("SKILL_MASTER_HOME")
     if env:
         return Path(env).expanduser(), "SKILL_MASTER_HOME"
-    for cand in (
-        Path.home() / "claude-skill-master" / "registry",
-        Path("/home/user/claude-skill-master/registry"),
-    ):
+    cands = [Path.home() / "claude-skill-master" / "registry"]
+    if os.name == "posix":  # the cloud checkout; on Windows this path would hang off the current drive's root
+        cands.append(Path("/home/user/claude-skill-master/registry"))
+    for cand in cands:
         if (cand / REGISTRY_MARKER).is_file():
             return cand, "registry checkout"
     return claude_home / "skill-master", "default"
@@ -464,15 +464,23 @@ class Ctx:
 
 # --------------------------------------------------------------------------- settings
 
+def managed_settings_file():
+    """Claude Code's managed-settings.json for this OS only: another OS's path is relative here
+    (C:/... on POSIX, /etc/... on Windows), so it would be read from the current directory or drive."""
+    if sys.platform == "win32":
+        return Path("C:/Program Files/ClaudeCode/managed-settings.json")
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/ClaudeCode/managed-settings.json")
+    return Path("/etc/claude-code/managed-settings.json")
+
+
 def settings_files(ctx):
     proj = ctx.project_root / ".claude"
     return [
         ("user", ctx.claude_home / "settings.json"),
         ("project", proj / "settings.json"),
         ("local", proj / "settings.local.json"),
-        ("managed", Path("/etc/claude-code/managed-settings.json")),
-        ("managed", Path("/Library/Application Support/ClaudeCode/managed-settings.json")),
-        ("managed", Path("C:/Program Files/ClaudeCode/managed-settings.json")),
+        ("managed", managed_settings_file()),
     ]
 
 

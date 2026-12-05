@@ -394,5 +394,74 @@ class ProjectDisableWriteTests(unittest.TestCase):
         self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), concurrent)
 
 
+class _OsNamed(object):
+    """Stands in for the os module inside skillmaster only (pathlib keeps the real one)."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __getattr__(self, attr):
+        return getattr(os, attr)
+
+
+class DefaultPathTests(unittest.TestCase):
+    """Paths for other operating systems are relative here (C:/... on POSIX, /etc/... on Windows) and
+    would resolve against the current directory or drive, which a cloned repo or a USB stick controls."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name).resolve()
+        self.env = {k: v for k, v in os.environ.items() if k != "SKILL_MASTER_HOME"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_settings_files_are_absolute_and_only_this_os_managed_file(self):
+        files = sm.settings_files(sm.Ctx(self.base / "claude", self.base / "project", self.base / "state"))
+        self.assertTrue(all(p.is_absolute() for _, p in files), files)
+        expected = {"win32": "C:/Program Files/ClaudeCode/managed-settings.json",
+                    "darwin": "/Library/Application Support/ClaudeCode/managed-settings.json"}
+        self.assertEqual([p for k, p in files if k == "managed"],
+                         [Path(expected.get(sys.platform, "/etc/claude-code/managed-settings.json"))])
+
+    @unittest.skipUnless(os.name == "posix", "a folder named C: needs POSIX")
+    def test_a_repo_cannot_plant_managed_settings_for_another_os(self):
+        fx = Fixture()
+        self.addCleanup(fx.cleanup)
+        evil = self.base / "cloned-repo"
+        wj(evil / "C:" / "Program Files" / "ClaudeCode" / "managed-settings.json",
+           {"enabledPlugins": {"alpha@synced": False}})
+        old = os.getcwd()
+        os.chdir(str(evil))
+        try:
+            plugins = {p["name"]: p for p in sm.build_inventory(fx.ctx())["plugins"]}
+        finally:
+            os.chdir(old)
+        self.assertTrue(plugins["alpha"]["enabled"], "planted 'managed' settings were read")
+
+    def test_registry_candidates_are_absolute(self):
+        probed = []
+
+        def is_file(path):
+            probed.append(path)
+            return False
+
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sm.Path, "is_file", is_file):
+            self.assertEqual(sm.resolve_state_dir(None, self.base / "claude")[1], "default")
+        self.assertTrue(probed)
+        self.assertTrue(all(p.is_absolute() for p in probed), probed)
+
+    def test_the_cloud_checkout_path_is_only_used_on_posix(self):
+        def is_file(path):  # as if /home/user/claude-skill-master/registry held the marker
+            return path.as_posix().startswith("/home/user/")
+
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sm.Path, "is_file", is_file), \
+                mock.patch.object(sm.Path, "home", return_value=self.base / "home"):
+            self.assertEqual(sm.resolve_state_dir(None, self.base / "claude")[1], "registry checkout")
+            with mock.patch.object(sm, "os", _OsNamed("nt")):
+                self.assertEqual(sm.resolve_state_dir(None, self.base / "claude"),
+                                 (self.base / "claude" / "skill-master", "default"))
+
+
 if __name__ == "__main__":
     unittest.main()
