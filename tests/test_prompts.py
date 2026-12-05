@@ -1034,7 +1034,8 @@ class PromptCliAgreementTests(unittest.TestCase):
                        "`enabled_reason`", "`required`", "`req`", "`shadowed_by`", "`dispatches_lifetime`",
                        "`dispatches` column", "`no_invocation_signal_plugins`", "`unused_enabled_plugins`",
                        "`history_days`", "`projects`", "`parse_health`", "`counters.status`", "`sources`",
-                       "`lifetime_uses`", "`--context-window <tokens>`", "`center`", "`large`", "`path`"):
+                       "`lifetime_uses`", "`--context-window <tokens>`", "`center`", "`large`", "`path`",
+                       "`context_window_assumed`", "`budget_at_1m`"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, audit)
         source = read(SCRIPT)

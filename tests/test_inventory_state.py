@@ -637,6 +637,37 @@ class ListingBudgetTests(Home):
                 self.assertEqual(code, 2)
                 self.assertIn("--context-window", err)
 
+    def test_an_assumed_context_window_also_gives_the_budget_at_1m(self):
+        # The budget scales with the context window, and an agent seldom knows its own (a 1M-context model ran
+        # the 2026-12-05 audit, which reported the 200K budget only). Without --context-window, both are given.
+        for argv in (("report", "--json", "--no-record"), ("inventory", "--json")):
+            with self.subTest(argv=argv):
+                code, out, err = self.cli(*argv)
+                self.assertEqual(code, 0, err)
+                b = json.loads(out)["listing_budget"]
+                self.assertEqual((b["context_window"], b["context_window_assumed"], b["budget_chars"]), (200000, True, 8000))
+                self.assertEqual(b["budget_at_1m"]["budget_chars"], 40000)
+                self.assertEqual(b["budget_at_1m"]["budget_tokens"], round(40000 * b["listing_tokens"] / b["listing_chars"]))
+                self.assertFalse(b["budget_at_1m"]["over_budget"])
+        code, out, err = self.cli("report", "--no-record")
+        self.assertIn("8,000 chars", out)
+        self.assertRegex(out, r"assumed[^\n]*1,000,000[^\n]*--context-window 1000000[^\n]*40,000 chars")
+        for window in ("200000", "1000000"):
+            with self.subTest(window=window):
+                code, out, err = self.cli("report", "--json", "--no-record", "--context-window", window)
+                b = json.loads(out)["listing_budget"]
+                self.assertFalse(b["context_window_assumed"])
+                self.assertNotIn("budget_at_1m", b)
+                code, out, err = self.cli("report", "--no-record", "--context-window", window)
+                self.assertNotIn("assumed", out)
+        self.settings("project", {"skillListingBudgetFraction": 0.00001})
+        b = self.inv()["listing_budget"]
+        self.assertEqual((b["budget_chars"], b["budget_at_1m"]["budget_chars"], b["budget_at_1m"]["over_budget"]),
+                         (8, 40, True))
+        with mock.patch.dict(os.environ, {"SLASH_COMMAND_TOOL_CHAR_BUDGET": "100000"}):
+            b = self.inv()["listing_budget"]
+        self.assertNotIn("budget_at_1m", b, "a fixed character budget does not scale with the window")
+
     def test_inventory_shows_the_budget(self):
         code, out, err = self.cli("inventory", "--json")
         self.assertEqual(json.loads(out)["listing_budget"]["budget_chars"], 8000)

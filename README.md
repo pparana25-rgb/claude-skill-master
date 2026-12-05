@@ -4,7 +4,7 @@ A Claude Code plugin that owns your skill set. It routes tasks to the right skil
 
 ## Why
 
-With dozens of plugins installed, Claude Code cannot fit every skill description into its always-on listing (the budget is about 1% of the context window). It keeps the names and drops most descriptions, so agents pick skills by name alone. skill-master searches the full SKILL.md files instead, and its audits shrink the set toward the listing budget. By default that budget is 8,000 characters at a 200K context, so with many plugins even the names alone may not fit.
+With dozens of plugins installed, Claude Code cannot fit every skill description into its always-on listing (the budget is about 1% of the context window). It keeps the names and drops most descriptions, so agents pick skills by name alone. skill-master searches the full SKILL.md files instead, and its audits shrink the set toward the listing budget. By default that budget is 8,000 characters at a 200K context (40,000 on a 1M-context model), so with many plugins even the names alone may not fit.
 
 ## What is in the plugin
 
