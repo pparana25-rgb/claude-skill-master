@@ -700,8 +700,9 @@ class AuditTests(unittest.TestCase):
                                r"[^.]*out of REMOVE and PROJECT-OFF")
         self.assertRegex(line, r"[Nn]o `scope`[^.]*loads in place from a marketplace added from a local folder")
         for needle in ("`claude plugin disable '<key>' --scope user` when its `enabled_reason` names user settings",
-                       "`claude plugin disable '<key>' --scope local`, run in the repo, when it names project or local "
-                       "settings", "`claude plugin marketplace remove '<marketplace>'`"):
+                       "`claude plugin disable '<key>' --scope local`, run in the audited repo (`paths` prints it as "
+                       "`project_root`), when it names project or local settings",
+                       "`claude plugin marketplace remove '<marketplace>'`"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, line)
         self.assertIn("`marketplace`", line)
