@@ -933,13 +933,14 @@ class StateDirWriteTests(unittest.TestCase):
         old = os.umask(0o022)
         try:
             for n, argv in enumerate((("inventory", "--save"), ("report", "--save", "--no-record"), ("usage",),
-                                      ("feedback", "add", "--skill", "none", "--verdict", "missing", "--note", "x"))):
+                                      ("feedback", "add", "--skill", "none", "--verdict", "missing", "--note", "x"),
+                                      ("paths",))):
                 with self.subTest(argv=argv):
                     top = self.base / ("fresh%d" % n)
                     state = top / "a" / "state"
                     code, out, err = self.run_with(state, *argv)
                     self.assertEqual(code, 0, err)
-                    dirs = [top, top / "a", state] + ([state / "snapshots"] if "report" in argv else [])
+                    dirs = [top, top / "a", state] + ([state / "snapshots"] if argv[0] in ("report", "paths") else [])
                     self.assertEqual({str(d): stat.S_IMODE(d.stat().st_mode) for d in dirs},
                                      {str(d): 0o700 for d in dirs})
         finally:

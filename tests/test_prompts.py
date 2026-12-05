@@ -704,9 +704,9 @@ class AuditTests(unittest.TestCase):
     def test_a_copy_whose_hooks_do_not_run_is_left_out_of_the_hooks_pass(self):
         # two marketplace copies of one name both load; managed settings decide which one runs its hooks
         text = norm(read(AGENT))
-        self.assertIn("`hooks_held_by` names that copy on the other", text)
+        self.assertIn("when managed settings turn on one that has hooks, `hooks_held_by` names that copy on the other", text)
         hooks_pass = re.search(r"5\. Hooks get their own pass\.[^\n]*", read(AGENT)).group(0)
-        self.assertIn("not a row with `shadowed_by` or `hooks_held_by`: its hooks do not run", hooks_pass)
+        self.assertIn("not an off row, or a row with `shadowed_by` or `hooks_held_by`: its hooks do not run", hooks_pass)
 
 
     def test_uninstall_names_the_scope_it_was_installed_at(self):

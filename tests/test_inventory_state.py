@@ -521,6 +521,96 @@ class NameConflictTests(Home):
         code, out, err = self.cli("overlaps", "--json", "--threshold", "0.3")
         self.assertEqual(json.loads(out)["clusters"], [], "a copy is not a near-duplicate of itself")
 
+    def test_a_managed_copy_without_hooks_does_not_hold_the_name_for_hooks(self):
+        # Claude Code registers hooks copy by copy, the managed copy first, and passes over a copy that has no
+        # hooks before it takes the name (code.claude.com/docs/en/plugins/loading.md, 'Hooks when two enabled
+        # plugins share a name'), so the other copy's hooks run
+        self.marketplace("tool@corp-mkt")
+        pub = self.marketplace("tool@public-mkt")
+        wj(pub / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "echo PUB-HOOK"}]}]}})
+        self.settings("user", {"enabledPlugins": {"tool@public-mkt": True}})
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True}})
+        self.assertIsNone(self.plugins()["tool@public-mkt"]["hooks_held_by"])
+        code, out, err = self.cli("report", "--json", "--no-record")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(list(json.loads(out)["hooks"]), ["tool@public-mkt"])
+
+    def test_usage_lists_the_hook_events_that_run_for_a_hook_only_name(self):
+        pub = self.marketplace("guard@public-mkt", skills=())
+        corp = self.marketplace("guard@corp-mkt", skills=())
+        for root, event, cmd in ((pub, "SessionStart", "echo PUB-CONTEXT"), (corp, "PreToolUse", "corp-guard check")):
+            wj(root / "hooks" / "hooks.json", {"hooks": {event: [{"hooks": [{"type": "command", "command": cmd}]}]}})
+        self.settings("user", {"enabledPlugins": {"guard@public-mkt": True}})
+        self.settings("managed", {"enabledPlugins": {"guard@corp-mkt": True}})
+
+        def rows():
+            code, out, err = self.cli("usage", "--json", "--no-record")
+            self.assertEqual(code, 0, err)
+            return [(r["plugin"], r["hook_events"]) for r in json.loads(out)["no_invocation_signal_plugins"]]
+
+        self.assertEqual(rows(), [("guard", ["PreToolUse"])], "the public copy's hooks do not run")
+        # with no managed entry the files do not show which copy holds the name: the events of both copies
+        self.settings("managed", {})
+        self.settings("user", {"enabledPlugins": {"guard@public-mkt": True, "guard@corp-mkt": True}})
+        self.assertEqual(rows(), [("guard", ["PreToolUse", "SessionStart"])])
+
+    def test_an_off_plugins_hooks_and_servers_are_not_listed_as_running(self):
+        root = self.marketplace("noisy@mkt")  # installed with no enabledPlugins entry: off
+        wj(root / "hooks" / "hooks.json", {"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": "noisy-inject"}]}]}})
+        wj(root / ".mcp.json", {"mcpServers": {"noisy-srv": {"command": "noisy-mcp"}}})
+        self.assertFalse(self.plugins()["noisy@mkt"]["enabled"])
+        code, out, err = self.cli("report", "--json", "--no-record")
+        rep = json.loads(out)
+        self.assertEqual((rep["hooks"], rep["mcp"]), ({}, {}))
+        code, out, err = self.cli("report", "--no-record")
+        self.assertNotIn("noisy-inject", out.split("## Hooks (run automatically)")[1].split("## Cross-plugin")[0])
+
+    def test_copies_that_share_a_key_keep_their_hooks_servers_and_labels_apart(self):
+        # two folders under ~/.claude/skills whose manifests give one name have one key, name@skills-dir
+        for n in ("a", "b"):
+            root = self.plugin(self.home / "skills" / ("tool-" + n), "tool")
+            wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+                {"type": "command", "command": "echo %s-HOOK" % n.upper()}]}]}})
+            wj(root / ".mcp.json", {"mcpServers": {"srv-" + n: {"command": "srv-" + n}}})
+        code, out, err = self.cli("report", "--json", "--no-record")
+        rep = json.loads(out)
+        self.assertEqual([c for h in rep["hooks"]["tool@skills-dir"] for c in h["commands"]], ["echo A-HOOK", "echo B-HOOK"])
+        self.assertEqual([m["name"] for m in rep["mcp"]["tool@skills-dir"]], ["srv-a", "srv-b"])
+        for argv in (("report", "--no-record"), ("inventory",)):
+            code, out, err = self.cli(*argv)
+            for n in ("a", "b"):
+                self.assertIn("tool@skills-dir (tool-%s)" % n, out, argv)
+
+    def test_the_inventory_table_shows_a_long_twin_key_whole(self):
+        keys = ("frontend-design@claude-plugins-official", "frontend-design@claude-plugins-official-fork")
+        for key in keys:
+            self.marketplace(key)
+        self.settings("user", {"enabledPlugins": {k: True for k in keys}})
+        code, out, err = self.cli("inventory")
+        self.assertEqual(code, 0, err)
+        for key in keys:
+            self.assertIn(key + " ", out)
+
+    def test_same_named_entries_of_other_origins_or_kinds_are_still_near_duplicates(self):
+        # only a plugin's twin copies are left out of overlaps: a personal and a project skill of one name, a
+        # skill and a command of one name, are duplicates the audit must see (one of them shadows the other)
+        desc = "Deploy the web service to production with blue green rollout, health checks and automatic rollback"
+        w(self.home / "skills" / "deploy" / "SKILL.md", skill(desc))
+        w(self.project / ".claude" / "skills" / "deploy" / "SKILL.md", skill(desc + " for this repo"))
+        code, out, err = self.cli("overlaps", "--cross-plugin", "--threshold", "0.4", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(c["members"], c["plugins"]) for c in json.loads(out)["clusters"]],
+                         [(["deploy", "deploy"], ["project", "user"])])
+        code, out, err = self.cli("report", "--json", "--no-record", "--threshold", "0.4")
+        self.assertEqual([c["members"] for c in json.loads(out)["overlap_clusters"]], [["deploy", "deploy"]])
+        ops = self.skills_dir("ops", skills=("deploy",), desc=desc)
+        w(ops / "commands" / "deploy.md", skill(desc + ": deploy"))
+        code, out, err = self.cli("overlaps", "--threshold", "0.4", "--json")
+        pairs = [tuple(p[1:]) for p in json.loads(out)["pairs"]]
+        self.assertIn(("ops:deploy", "ops:deploy"), pairs)
+
     def test_paths_makes_the_snapshots_folder_so_a_first_redirect_into_it_works(self):
         # the agent runs `paths` first, then sends big output to <state dir>/snapshots/ with a shell redirect,
         # which fails before the CLI starts when the folder is missing
