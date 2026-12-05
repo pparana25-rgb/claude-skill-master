@@ -902,6 +902,32 @@ class OutOfRangeValueTests(unittest.TestCase):
             self.ok(*argv)
         self.assertEqual(self.h.ledger.read_bytes(), before, "the append-only ledger is never rewritten")
 
+    # Well-formed times that leave datetime's range once converted to UTC: iso() raised OverflowError
+    BEYOND_UTC = ("0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00")
+
+    def test_a_transcript_time_whose_utc_value_is_out_of_range_is_skipped(self):
+        for n, ts in enumerate(self.BEYOND_UTC):
+            with self.subTest(ts=ts):
+                self.h.transcript([user_text("hello", ts, session="u%d" % n),
+                                   tool_use("Skill", {"skill": "alpha:tdd"}, ts, session="t%d" % n),
+                                   tool_use("Skill", {"skill": "alpha:lint"}, ago(1))], rel="-x-project/e%d.jsonl" % n)
+                for argv in (("usage", "--no-record"), ("report", "--no-record"), ("usage",), ("report", "--json")):
+                    self.ok(*argv)
+                self.assertEqual({r["ts"][:4] for r in sm.read_jsonl(self.h.ledger)}, {ago(1)[:4]})
+                self.assertEqual([r["id"] for r in self.h.usage("--no-record")["items"]], ["alpha:lint"])
+
+    def test_a_counter_time_whose_utc_value_is_out_of_range_is_ignored(self):
+        for ts in self.BEYOND_UTC:
+            with self.subTest(ts=ts):
+                wj(self.h.home / ".claude.json", {"skillUsage": {"alpha:tdd": {"usageCount": 5, "lastUsedAt": ts}},
+                                                  "pluginUsage": {"alpha@synced": {"usageCount": 3, "lastUsedAt": ts}}})
+                for argv in (("usage", "--no-record"), ("usage", "--json", "--no-record"), ("report", "--no-record"),
+                             ("report", "--json", "--no-record")):
+                    self.ok(*argv)
+                st = self.h.usage("--no-record")
+                self.assertEqual(st["counters"]["skills"]["alpha:tdd"], {"lifetime_uses": 5, "last_used": None})
+                self.assertEqual(st["items"], [])
+
     def test_a_session_id_that_is_not_text_is_recorded_as_the_files_session(self):
         self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(1), session=["a"])])
         self.assertEqual([(r["id"], r["sessions"]) for r in self.h.usage()["items"]], [("alpha:tdd", 1)])

@@ -190,7 +190,10 @@ def parse_ts(s):
         t = dt.datetime.fromisoformat(s)
     except ValueError:
         return None
-    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+    try:  # in UTC: an offset can carry a well-formed time out of datetime's range (0001-01-01T00:00:00+14:00)
+        return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc)
+    except OverflowError:
+        return None
 
 
 UTF8_BOM = b"\xef\xbb\xbf"
