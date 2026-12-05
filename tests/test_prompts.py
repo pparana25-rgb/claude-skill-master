@@ -778,6 +778,17 @@ class DocsTests(unittest.TestCase):
         self.assertIn("known_hosts", text)
         self.assertIn("Disable or remove one of them.", text)
 
+    def test_readme_checks_the_private_clone_as_claude_code_runs_it(self):
+        # Claude Code runs git with every prompt off (plugins/host-marketplace.md, "Grant access to a private
+        # marketplace"), so a clone that works in a terminal only after a passphrase or username prompt fails there.
+        text = norm(read(README))
+        self.assertNotIn("`git clone` of the repo works in your terminal", text)
+        for needle in ("GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_SSH_COMMAND='ssh -o BatchMode=yes' git ls-remote",
+                       "without a passphrase prompt", "`ssh-agent`", "`~/.ssh/known_hosts`",
+                       "`gh auth login`, then `gh auth setup-git`", "`CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1`"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)
+
     def test_readme_explains_ledger_merges_outside_local_git(self):
         # GitHub's merge button may ignore merge=union, and a plain pull aborts
         # while local appends are uncommitted.

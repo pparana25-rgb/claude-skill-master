@@ -28,7 +28,13 @@ No hooks, no MCP servers, no dependencies beyond the Python standard library.
 
 **Everywhere (recommended).** claude.ai → Customize → Plugins → Add → Add marketplace → `pparana25-rgb/claude-skill-master`. The repo is private, so connect GitHub and give the Claude GitHub App access to it when asked. Then add the `skill-master` plugin. It syncs into cloud sessions and into Claude Code on your machine (v2.1.273+, signed in with the same claude.ai account; start a new session or run `/reload-plugins`).
 
-**This machine only (no claude.ai sync).** The repo is private, and Claude Code clones it with the git credentials you already have, without prompting for any. Check first that `git clone` of the repo works in your terminal: over HTTPS after `gh auth login`, or over SSH with a key GitHub knows and github.com in `~/.ssh/known_hosts`. Then:
+**This machine only (no claude.ai sync).** The repo is private, and Claude Code clones it with the git credentials your machine already holds, with every git prompt turned off. Over SSH, which it tries first, your key must work without a passphrase prompt (for example because it is loaded in `ssh-agent`), and github.com must already be in `~/.ssh/known_hosts`. Over HTTPS the credential must already be stored: run `gh auth login`, then `gh auth setup-git`. On a machine with no GitHub SSH key, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` in the environment Claude Code starts from (your shell profile, say): it skips the SSH probe, and plugin updates fail without it. Check first that git reaches the repo with its prompts off, as Claude Code runs it (Git Bash on Windows; for HTTPS, use `https://github.com/pparana25-rgb/claude-skill-master.git`):
+
+```bash
+GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_SSH_COMMAND='ssh -o BatchMode=yes' git ls-remote git@github.com:pparana25-rgb/claude-skill-master.git
+```
+
+It should list refs; if it fails, so would Claude Code. Then:
 
 ```bash
 claude plugin marketplace add pparana25-rgb/claude-skill-master
