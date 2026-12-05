@@ -706,7 +706,14 @@ class AuditTests(unittest.TestCase):
         text = norm(read(AGENT))
         self.assertIn("when managed settings turn on one that has hooks, `hooks_held_by` names that copy on the other", text)
         hooks_pass = re.search(r"5\. Hooks get their own pass\.[^\n]*", read(AGENT)).group(0)
-        self.assertIn("not an off row, or a row with `shadowed_by` or `hooks_held_by`: its hooks do not run", hooks_pass)
+        self.assertIn("not an off row, or a row with `shadowed_by`, `hooks_held_by` or `hooks_disabled_by`: its hooks do "
+                      "not run", hooks_pass)
+        # disableAllHooks and allowManagedHooksOnly keep a plugin on but stop its hooks
+        self.assertIn("`hooks_disabled_by` gives the setting that stops them", text)
+        # an installed plugin that is off still holds its name; a refused plugin loads nothing
+        self.assertIn("an installed marketplace plugin that is off still holds its name against `~/.claude/skills` "
+                      "copies", text)
+        self.assertIn("`plugin-not-loaded`: a hooks entry over which Claude Code refuses the whole plugin", text)
 
 
     def test_uninstall_names_the_scope_it_was_installed_at(self):
@@ -1066,7 +1073,8 @@ class PromptCliAgreementTests(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, audit)
         source = read(SCRIPT)
-        for kind in ("description-cut", "bom-in-json", "hidden-characters", "outside-plugin", "outside-project"):
+        for kind in ("description-cut", "bom-in-json", "hooks-not-loaded", "plugin-not-loaded", "hidden-characters",
+                     "outside-plugin", "outside-project"):
             with self.subTest(issue=kind):
                 self.assertIn("`%s`" % kind, audit)
                 self.assertTrue(kind in source or ('"outside-%s' in source and '"%s")' % kind[8:] in source), kind)
@@ -1144,10 +1152,48 @@ class MergedDocsTests(unittest.TestCase):
                        "`mcp__plugin_*`", "0700", "0600", "`subagents/workflows/`", "`journal.jsonl`",
                        "`cleanupPeriodDays`", "`skillUsage` and `pluginUsage`", "Only those two blocks",
                        "`.claude.json`", "toward the listing budget", "8,000 characters", "MDM",
-                       "`claude plugin list --json`", "`CLAUDE_CODE_PLUGIN_CACHE_DIR`", "256 KB", "absolute `PATH`"):
+                       "`claude plugin list --json`", "`CLAUDE_CODE_PLUGIN_CACHE_DIR`", "256 KB", "absolute `PATH`",
+                       "`disableAllHooks`", "`allowManagedHooksOnly`", "`hooks_disabled_by`",
+                       "its MCP list holds every plugin that is on", "only the signed-in account's",
+                       "refuse the whole plugin", "`plugin-not-loaded`", "letter case included", "`<name>@synced`",
+                       "any event Claude Code knows"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
         self.assertNotIn("until the listing fits again", text)
+        # gaps the CLI now models
+        self.assertNotIn("hook event names are not checked", text)
+        self.assertNotIn("turned off outside managed settings", text)
+
+    def test_a_managed_disable_all_hooks_stops_the_hooks_of_managed_plugins_too(self):
+        # Claude Code 2.1.337 drops every plugin hook under a disableAllHooks true from managed settings (the file or
+        # a drop-in), plugins set true in managed enabledPlugins included; the exception for those plugins holds only
+        # for a disableAllHooks from another file and for allowManagedHooksOnly. The prompt and README say the same.
+        for path in (AGENT, README):
+            with self.subTest(file=path.name):
+                sentence = re.search(r"`disableAllHooks`[^.]*`allowManagedHooksOnly`[^.]*\.", norm(read(path)))
+                self.assertIsNotNone(sentence, "say what disableAllHooks and allowManagedHooksOnly do")
+                self.assertRegex(sentence.group(0), r" keep plugins on but stop their hooks, except those of plugins "
+                                                    r"[^.;:]*, and a managed `disableAllHooks` stops those too")
+        self.assertIn("A true from managed settings stops every plugin's hooks", norm(sm._hook_policy.__doc__))
+
+    def test_readme_names_every_hooks_value_over_which_claude_code_refuses_a_plugin(self):
+        # Claude Code 2.1.337 refuses the plugin when a hooks file's `hooks` is there but neither an object nor null:
+        # `false`, 0 and "" too. A null costs only that file's hooks (hooks-not-loaded).
+        m = re.search(r"a hooks file whose `hooks` is anything but an object or null \(([^)]*)\), makes Claude Code "
+                      r"refuse the whole plugin", norm(read(README)))
+        self.assertIsNotNone(m, "README must say which `hooks` values make Claude Code refuse a plugin")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "hooks").mkdir()
+            for value in ([], "", "x", 0, 3, False, True, None, {}):
+                with self.subTest(value=value):
+                    (root / "hooks" / "hooks.json").write_text(json.dumps({"hooks": value}), encoding="utf-8")
+                    refused = sm._plugin_hooks(root, {}, [])[2]
+                    if value is None or isinstance(value, dict):
+                        self.assertIsNone(refused)
+                    else:
+                        self.assertTrue(refused and refused.endswith("not %s" % sm._json_kind(value)), refused)
+                        self.assertIn(sm._json_kind(value), m.group(1))
 
     def test_claude_md_keeps_manual_runs_off_real_state(self):
         text = norm(read(CLAUDE_MD))

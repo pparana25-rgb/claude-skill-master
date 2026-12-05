@@ -75,6 +75,21 @@ class Home(unittest.TestCase):
     def skills_dir(self, name, **kw):
         return self.plugin(self.home / "skills" / name, name, **kw)
 
+    def in_place(self, key, name=None, **kw):
+        """`key` (<entry>@<marketplace>) as a relative-path plugin of a marketplace added from a local folder,
+        which Claude Code serves in place, with no install record."""
+        entry, mkt = key.split("@")
+        market = self.base / "markets" / mkt
+        cat = market / ".claude-plugin" / "marketplace.json"
+        data = json.loads(cat.read_text(encoding="utf-8")) if cat.exists() else {"name": mkt, "plugins": []}
+        data["plugins"].append({"name": entry, "source": "./" + entry})
+        wj(cat, data)
+        km = self.home / "plugins" / "known_marketplaces.json"
+        known = json.loads(km.read_text(encoding="utf-8")) if km.exists() else {}
+        known[mkt] = {"source": {"source": "directory", "path": str(market)}, "installLocation": str(market)}
+        wj(km, known)
+        return self.plugin(market / entry, name or entry, **kw)
+
     def settings(self, scope, obj, project=None):
         proj = project or self.project
         path = {"user": self.home / "settings.json", "project": proj / ".claude" / "settings.json",
@@ -150,19 +165,19 @@ class ManagedSourceTests(Home):
     (managed-settings.md, 'Split a file-based policy across teams')."""
 
     def test_drop_ins_merge_after_the_base_file_in_name_order(self):
-        self.synced("alpha")
-        self.synced("gamma")
-        self.synced("delta")
-        self.settings("managed", {"enabledPlugins": {"alpha@synced": False, "delta@synced": False}})
+        # marketplace plugins: a managed id of a synced or skills-dir copy's name keeps that copy from loading
+        for key in ("alpha@mkt", "gamma@mkt", "delta@mkt"):
+            self.marketplace(key)
+        self.settings("managed", {"enabledPlugins": {"alpha@mkt": False, "delta@mkt": True}})
         d = self.managed.parent / "managed-settings.d"
-        wj(d / "20-second.json", {"enabledPlugins": {"alpha@synced": True}})
-        wj(d / "10-first.json", {"enabledPlugins": {"alpha@synced": False, "gamma@synced": False}})
-        wj(d / ".30-hidden.json", {"enabledPlugins": {"alpha@synced": False}})
-        w(d / "40-notes.txt", '{"enabledPlugins": {"alpha@synced": false}}')
+        wj(d / "20-second.json", {"enabledPlugins": {"alpha@mkt": True}})
+        wj(d / "10-first.json", {"enabledPlugins": {"alpha@mkt": False, "gamma@mkt": True}})
+        wj(d / ".30-hidden.json", {"enabledPlugins": {"alpha@mkt": False}})
+        w(d / "40-notes.txt", '{"enabledPlugins": {"alpha@mkt": false}}')
         ps = self.plugins()
-        self.assertTrue(ps["alpha@synced"]["enabled"], "20-second.json comes last and wins")
-        self.assertFalse(ps["gamma@synced"]["enabled"])
-        self.assertFalse(ps["delta@synced"]["enabled"], "a key no drop-in mentions keeps the base value")
+        self.assertTrue(ps["alpha@mkt"]["enabled"], "20-second.json comes last and wins")
+        self.assertTrue(ps["gamma@mkt"]["enabled"])
+        self.assertTrue(ps["delta@mkt"]["enabled"], "a key no drop-in mentions keeps the base value")
         code, out, err = self.cli("paths", "--json")
         listed = json.loads(out)["settings_files"]
         self.assertIn("managed:%s" % (d / "10-first.json"), listed)
@@ -379,10 +394,14 @@ class RequiredPluginTests(Home):
                                                      "local-kit@skills-dir": True, "blocked@mkt": False}})
         self.marketplace("blocked@mkt")
         ps = self.plugins()
-        for key in ("corp@mkt", "orgsync@synced", "local-kit@skills-dir"):
+        self.assertTrue(ps["corp@mkt"]["enabled"], ps["corp@mkt"]["enabled_reason"])
+        self.assertTrue(ps["corp@mkt"]["required"], ps["corp@mkt"]["enabled_reason"])
+        self.assertIn("managed settings", ps["corp@mkt"]["enabled_reason"])
+        # a managed id holds its name, so Claude Code 2.1.337 loads no synced or ~/.claude/skills copy of it, the
+        # copy whose own id it is included ('locked by managed settings'; see ManagedNameLockTests)
+        for key in ("orgsync@synced", "local-kit@skills-dir"):
             with self.subTest(key=key):
-                self.assertTrue(ps[key]["enabled"], ps[key]["enabled_reason"])
-                self.assertTrue(ps[key]["required"], ps[key]["enabled_reason"])
+                self.assertEqual((ps[key]["enabled"], ps[key]["required"], ps[key]["shadowed_by"]), (False, False, key))
                 self.assertIn("managed settings", ps[key]["enabled_reason"])
         self.assertEqual(ps["corp@mkt"]["scope"], "user", "the row keeps the record that covers this project")
         self.assertEqual((ps["mine@mkt"]["enabled"], ps["mine@mkt"]["required"]), (True, False))
@@ -448,14 +467,16 @@ class NameConflictTests(Home):
         self.assertEqual(ps["tool@skills-dir"]["shadowed_by"], "tool@mkt")
         self.assertEqual(ps["tool@synced"]["shadowed_by"], "tool@mkt")
 
-    def test_a_copy_listed_in_managed_settings_wins(self):
+    def test_a_managed_id_of_a_synced_copy_locks_that_copy_and_the_marketplace_copy_loads(self):
+        # Claude Code 2.1.337: 'claude.ai-synced copy of "tool" ignored: plugin is locked by managed settings', also
+        # for the copy's own id; marketplace copies are never locked by name
         self.synced("tool")
         self.marketplace("tool@mkt")
         self.settings("user", {"enabledPlugins": {"tool@mkt": True}})
         self.settings("managed", {"enabledPlugins": {"tool@synced": True}})
         ps = self.plugins()
-        self.assertTrue(ps["tool@synced"]["enabled"])
-        self.assertEqual(ps["tool@mkt"]["shadowed_by"], "tool@synced")
+        self.assertEqual((ps["tool@synced"]["enabled"], ps["tool@synced"]["shadowed_by"]), (False, "tool@synced"))
+        self.assertEqual((ps["tool@mkt"]["enabled"], ps["tool@mkt"]["shadowed_by"]), (True, None))
 
     def test_manifest_names_are_compared_and_equal_ranks_all_load(self):
         self.marketplace("a@one", name="tool")
@@ -476,6 +497,7 @@ class NameConflictTests(Home):
         for root, word in ((corp, "CORP"), (pub, "PUB")):
             wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
                 {"type": "command", "command": "echo %s-HOOK" % word}]}]}})
+            wj(root / ".mcp.json", {"mcpServers": {"srv-" + word.lower(): {"command": word.lower() + "-mcp"}}})
         self.settings("user", {"enabledPlugins": {"tool@public-mkt": True}})
         self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True}})
         ps = self.plugins()
@@ -497,10 +519,19 @@ class NameConflictTests(Home):
         # the hooks that run are the managed copy's; the maps are keyed by plugin key, so twins do not collide
         self.assertEqual(rep["hooks"], {"tool@corp-mkt": [{"event": "SessionStart", "matcher": "",
                                                            "commands": ["echo CORP-HOOK"]}]})
+        # both copies load, so the MCP servers of both start: only the hooks list leaves the held copy out
+        self.assertEqual({k: [m["name"] for m in v] for k, v in rep["mcp"].items()},
+                         {"tool@corp-mkt": ["srv-corp"], "tool@public-mkt": ["srv-pub"]})
+        code, out, err = self.cli("report", "--json", "--no-record", "--plugin", "tool@public-mkt")
+        view = json.loads(out)
+        self.assertEqual((view["hooks"], list(view["mcp"])), ({}, ["tool@public-mkt"]))
         code, out, err = self.cli("report", "--no-record")
         hooks = out.split("## Hooks (run automatically)")[1].split("## MCP servers")[0]
         self.assertIn("tool@corp-mkt: SessionStart -> echo CORP-HOOK", hooks)
         self.assertNotIn("PUB-HOOK", hooks)
+        mcp = out.split("## MCP servers")[1].split("## Cross-plugin")[0]
+        self.assertIn("- tool@corp-mkt: srv-corp (stdio corp-mcp)", mcp)
+        self.assertIn("- tool@public-mkt: srv-pub (stdio pub-mcp)", mcp)
         self.assertIn("- tool@public-mkt: on, enabledPlugins true in user settings; its hooks do not run: tool@corp-mkt "
                       "holds the plugin name", out)
         for key in ("tool@corp-mkt", "tool@public-mkt", "tool@skills-dir"):  # rows of the same name show the key
@@ -619,6 +650,763 @@ class NameConflictTests(Home):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["snapshots_dir"], str(self.state / "snapshots"))
         self.assertTrue((self.state / "snapshots").is_dir())
+
+
+class ManagedNameLockTests(Home):
+    """An id in managed enabledPlugins holds its name, true or false, installed or not: Claude Code loads no
+    ~/.claude/skills or synced copy of that name ('the name "tool" is already taken by managed settings'),
+    while marketplace copies still load (plugins/loading.md#name-conflicts, item 1). The name is the part of the
+    id before '@' (InstalledNameLockTests has the manifest names of installed plugins). A synced copy is let
+    through when its sidecar names the marketplace of a managed id that is true (AdmittedSyncedCopyTests).
+    Checked against Claude Code 2.1.337 (`claude plugin list --json` and the hooks `claude -p` runs)."""
+
+    def hooked(self, root, word):
+        wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "echo %s-HOOK" % word}]}]}})
+        return root
+
+    def assert_locked(self, p, by):
+        self.assertEqual((p["enabled"], p["required"], p["shadowed_by"]), (False, False, by), p["enabled_reason"])
+        self.assertIn("managed settings", p["enabled_reason"])
+        self.assertTrue(p["enabled_reason"].startswith("not loaded: "), p["enabled_reason"])
+
+    def test_a_managed_id_locks_its_name_for_skills_dir_and_synced_copies(self):
+        self.hooked(self.skills_dir("tool"), "LOCAL")
+        self.hooked(self.synced("kit"), "SYNCED")
+        for value in (False, True):  # tool@corp-mkt and kit@corp-mkt are not installed
+            with self.subTest(value=value):
+                self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": value, "Kit@Corp-Mkt": value}})
+                ps = self.plugins()
+                self.assert_locked(ps["tool@skills-dir"], "tool@corp-mkt")
+                self.assert_locked(ps["kit@synced"], "Kit@Corp-Mkt")
+                code, out, err = self.cli("report", "--json", "--no-record")
+                rep = json.loads(out)
+                self.assertEqual((rep["hooks"], rep["totals"]["enabled_plugins"]), ({}, 0))
+                self.assertEqual(self.search("does", "one", "thing"), [])
+                code, out, err = self.cli("report", "--no-record")
+                self.assertNotIn("LOCAL-HOOK", out.split("## Hooks (run automatically)")[1])
+
+    def test_marketplace_copies_still_load(self):
+        self.marketplace("tool@public-mkt")
+        self.settings("user", {"enabledPlugins": {"tool@public-mkt": True}})
+        for value in (False, True):
+            with self.subTest(value=value):
+                self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": value}})
+                p = self.plugins()["tool@public-mkt"]
+                self.assertEqual((p["enabled"], p["shadowed_by"]), (True, None))
+
+    def test_a_bare_key_a_value_that_is_not_a_boolean_and_other_scopes_lock_nothing(self):
+        self.skills_dir("tool")
+        self.synced("kit")
+        for scope, entries in (("managed", {"tool": False, "kit": False}),
+                               ("managed", {"tool@corp-mkt": "no", "kit@corp-mkt": 0}),
+                               ("user", {"tool@corp-mkt": False, "kit@corp-mkt": False}),
+                               ("local", {"tool@corp-mkt": False, "kit@corp-mkt": False})):
+            with self.subTest(scope=scope, entries=entries):
+                self.settings(scope, {"enabledPlugins": entries})
+                ps = self.plugins()
+                for key in ("tool@skills-dir", "kit@synced"):
+                    self.assertEqual((ps[key]["enabled"], ps[key]["shadowed_by"]), (True, None), key)
+                self.settings(scope, {})
+
+    def test_the_name_is_the_ids_name_part_not_the_folder(self):
+        self.plugin(self.home / "skills" / "tool", "x")  # folder tool, manifest name x
+        self.settings("managed", {"enabledPlugins": {"x@corp-mkt": False}})
+        self.assert_locked(self.plugins()["x@skills-dir"], "x@corp-mkt")
+
+    def test_a_managed_entry_for_the_copys_own_id_locks_it_too(self):
+        self.skills_dir("tool")
+        self.synced("kit")
+        self.settings("managed", {"enabledPlugins": {"tool@skills-dir": True, "kit@synced": True}})
+        ps = self.plugins()
+        self.assert_locked(ps["tool@skills-dir"], "tool@skills-dir")
+        self.assert_locked(ps["kit@synced"], "kit@synced")
+
+    def test_a_synced_copy_attributed_to_a_managed_marketplace_loads(self):
+        # admitted when every managed id of its name is true and one of them names the marketplace that its
+        # <folder>.meta.json sidecar gives (letter case aside); the account manifest row does not count
+        self.synced("tool", meta={"marketplace_name": "Corp-Mkt"})
+        self.synced("kit", row={"marketplaceName": "corp-mkt"})
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True, "kit@corp-mkt": True}})
+        ps = self.plugins()
+        self.assertEqual((ps["tool@synced"]["enabled"], ps["tool@synced"]["shadowed_by"]), (True, None))
+        self.assertEqual(ps["tool@synced"]["enabled_reason"], AdmittedSyncedCopyTests.ON)
+        self.assert_locked(ps["kit@synced"], "kit@corp-mkt")
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": False}})
+        self.assert_locked(self.plugins()["tool@synced"], "tool@corp-mkt")
+
+    def test_a_locked_copy_keeps_a_claude_ai_requirement(self):
+        self.synced("tool", meta={"installation_preference": "required"})
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": False}})
+        p = self.plugins()["tool@synced"]
+        self.assertEqual((p["enabled"], p["required"], p["shadowed_by"]), (False, True, "tool@corp-mkt"))
+
+
+class InstalledNameLockTests(Home):
+    """A marketplace plugin that Claude Code loads, on or off, holds its manifest name against ~/.claude/skills
+    copies ('the name "tool" is already taken by an installed plugin (x@corp-mkt)'). Claude Code loads each
+    marketplace plugin that a settings file of any scope names in enabledPlugins, true or false, and that is
+    installed for this project or served in place from a local-folder marketplace; one with no entry, one
+    installed only for another project and one whose hooks file it refuses hold nothing. Manifest names are
+    compared exactly, letter case included, and synced copies are not held. Checked against Claude Code 2.1.337
+    (`claude plugin list --json` and the hooks `claude -p` runs)."""
+
+    def setUp(self):
+        super().setUp()
+        root = self.skills_dir("tool")
+        wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "echo LOCAL-HOOK"}]}]}})
+
+    def only(self, scope, entries):
+        """enabledPlugins `entries` in `scope` and in no other settings file."""
+        for s in ("user", "project", "local", "managed"):
+            self.settings(s, {"enabledPlugins": entries} if s == scope else {})
+
+    def local(self):
+        p = self.plugins()["tool@skills-dir"]
+        return p["enabled"], p["shadowed_by"]
+
+    def assert_held(self, by="x@corp-mkt"):
+        p = self.plugins()["tool@skills-dir"]
+        self.assertEqual((p["enabled"], p["required"], p["shadowed_by"]), (False, False, by), p["enabled_reason"])
+        self.assertEqual(p["enabled_reason"], "not loaded: %s, an installed plugin, holds the plugin name" % by)
+        code, out, err = self.cli("report", "--json", "--no-record")
+        self.assertNotIn("tool@skills-dir", json.loads(out)["hooks"])
+        self.assertEqual(self.search("does", "one", "thing"), [])
+
+    def test_an_installed_plugin_set_false_in_any_scope_holds_its_name(self):
+        self.marketplace("x@corp-mkt", name="tool")
+        for scope in ("user", "project", "local", "managed"):
+            with self.subTest(scope=scope):
+                self.only(scope, {"x@corp-mkt": False})
+                self.assertFalse(self.plugins()["x@corp-mkt"]["enabled"])
+                self.assert_held()
+        self.only("user", {})
+        self.assertEqual(self.local(), (True, None), "with no enabledPlugins entry Claude Code does not load it")
+
+    def test_a_synced_copy_is_not_held_by_a_plugin_that_is_off(self):
+        # the held ~/.claude/skills copy does not load, so it does not shadow the synced copy either
+        self.marketplace("x@corp-mkt", name="tool")
+        self.synced("tool")
+        self.settings("user", {"enabledPlugins": {"x@corp-mkt": False}})
+        ps = self.plugins()
+        self.assertEqual((ps["tool@skills-dir"]["enabled"], ps["tool@skills-dir"]["shadowed_by"]), (False, "x@corp-mkt"))
+        self.assertEqual((ps["tool@synced"]["enabled"], ps["tool@synced"]["shadowed_by"]), (True, None))
+
+    def test_manifest_names_are_compared_exactly(self):
+        # an installed plugin named "Tool" holds nothing against a copy named "tool", managed or not, off or on
+        self.marketplace("x@corp-mkt", name="Tool")
+        for scope, value in (("managed", False), ("managed", True), ("user", False), ("user", True)):
+            with self.subTest(scope=scope, value=value):
+                self.only(scope, {"x@corp-mkt": value})
+                self.assertEqual(self.plugins()["x@corp-mkt"]["enabled"], value)
+                self.assertEqual(self.local(), (True, None))
+                code, out, err = self.cli("report", "--json", "--no-record")
+                self.assertIn("tool@skills-dir", json.loads(out)["hooks"])
+
+    def test_an_install_for_another_project_holds_nothing(self):
+        self.marketplace("x@corp-mkt", [{"scope": "project", "projectPath": str(self.base / "elsewhere")}],
+                         name="tool")
+        self.settings("user", {"enabledPlugins": {"x@corp-mkt": False}})
+        self.assertEqual(self.local(), (True, None))
+
+    def test_a_plugin_served_in_place_holds_its_name_on_or_off(self):
+        self.in_place("x@corp-mkt", name="tool")
+        self.assertEqual(self.local(), (True, None), "no entry: not loaded")
+        for scope in ("managed", "user", "project"):
+            with self.subTest(scope=scope):
+                self.only(scope, {"x@corp-mkt": False})
+                self.assert_held()
+        self.only("managed", {"x@corp-mkt": True})
+        p = self.plugins()["tool@skills-dir"]
+        self.assertEqual((p["enabled"], p["shadowed_by"]), (False, "x@corp-mkt"))
+
+    def test_a_plugin_claude_code_refuses_holds_nothing(self):
+        root = self.marketplace("x@corp-mkt", name="tool")
+        wj(root / "hooks" / "hooks.json", {"hooks": []})
+        for value in (True, False):
+            with self.subTest(value=value):
+                self.only("user", {"x@corp-mkt": value})
+                self.assertFalse(self.plugins()["x@corp-mkt"]["enabled"])
+                self.assertEqual(self.local(), (True, None))
+
+
+class HookSettingTests(Home):
+    """disableAllHooks and allowManagedHooksOnly (settings-reference.md): the plugins stay on, but their hooks do
+    not run. disableAllHooks follows settings precedence, so a later scope's false overrides an earlier true. A
+    true in user, project or local settings, or allowManagedHooksOnly true in managed settings, keeps only the
+    hooks of plugins set true in managed enabledPlugins, matched on the full plugin@marketplace id; disableAllHooks
+    true in managed settings stops every plugin's hooks. Checked against Claude Code 2.1.337."""
+
+    ALL = ["corpguard@corp-mkt", "hooky@skills-dir", "pubhook@public-mkt"]
+
+    def setUp(self):
+        super().setUp()
+        self.hooked(self.marketplace("corpguard@corp-mkt", skills=()), "PreToolUse", "corp-guard")
+        pub = self.hooked(self.marketplace("pubhook@public-mkt", skills=()), "SessionStart", "pub-inject-context")
+        wj(pub / ".mcp.json", {"mcpServers": {"pub-srv": {"command": "pub-mcp"}}})
+        self.hooked(self.skills_dir("hooky", skills=()), "UserPromptSubmit", "hooky-inject")
+        self.user = {"enabledPlugins": {"pubhook@public-mkt": True}}
+        self.policy = {"enabledPlugins": {"corpguard@corp-mkt": True}}
+        self.settings("user", self.user)
+        self.settings("managed", self.policy)
+
+    def hooked(self, root, event, cmd):
+        wj(root / "hooks" / "hooks.json", {"hooks": {event: [{"hooks": [{"type": "command", "command": cmd}]}]}})
+        return root
+
+    def report(self, *argv):
+        code, out, err = self.cli("report", "--json", "--no-record", *argv)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def running(self):
+        return sorted(self.report()["hooks"])
+
+    def stopped(self, rep=None):
+        return {r["key"]: r["hooks_disabled_by"] for r in (rep or self.report())["plugins"]}
+
+    def test_without_these_settings_every_plugin_hook_runs(self):
+        rep = self.report()
+        self.assertEqual(sorted(rep["hooks"]), self.ALL)
+        self.assertEqual(self.stopped(rep), dict.fromkeys(self.ALL))
+
+    def test_disable_all_hooks_outside_managed_settings_keeps_only_the_managed_plugins_hooks(self):
+        for scope in ("user", "project", "local"):
+            with self.subTest(scope=scope):
+                self.settings(scope, dict(self.user if scope == "user" else {}, disableAllHooks=True))
+                rep = self.report()
+                self.assertEqual(sorted(rep["hooks"]), ["corpguard@corp-mkt"])
+                why = "disableAllHooks true in %s settings" % scope
+                self.assertEqual(self.stopped(rep), {"corpguard@corp-mkt": None, "hooky@skills-dir": why,
+                                                     "pubhook@public-mkt": why})
+                # the plugins stay on (`claude plugin list` still shows them enabled); only their hooks stop
+                self.assertEqual({r["key"]: (r["enabled"], r["enabled_reason"], r["required"]) for r in rep["plugins"]},
+                                 {"corpguard@corp-mkt": (True, "enabledPlugins true in managed settings", True),
+                                  "hooky@skills-dir": (True, "on by default", False),
+                                  "pubhook@public-mkt": (True, "enabledPlugins true in user settings", False)})
+                self.assertEqual(list(rep["mcp"]), ["pubhook@public-mkt"], "MCP servers still start")
+                self.settings(scope, self.user if scope == "user" else {})
+
+    def test_a_later_scope_wins_and_values_that_are_not_booleans_are_ignored(self):
+        self.settings("user", dict(self.user, disableAllHooks=True))
+        self.settings("project", {"disableAllHooks": "false"})
+        self.assertEqual(self.running(), ["corpguard@corp-mkt"], "a string is no boolean: the user's true stands")
+        self.settings("project", {"disableAllHooks": False})
+        self.assertEqual(self.running(), self.ALL, "the project's false overrides the user's true")
+        self.settings("local", {"disableAllHooks": True})
+        self.assertEqual(self.running(), ["corpguard@corp-mkt"], "local settings come after project settings")
+        self.settings("managed", dict(self.policy, disableAllHooks=False))
+        self.assertEqual(self.running(), self.ALL, "managed settings come last")
+        # each in a file of its own: Claude Code 2.1.337 skips a whole settings file that holds a value of the wrong type
+        self.settings("user", self.user)
+        self.settings("project", {})
+        self.settings("managed", self.policy)
+        self.settings("local", {"disableAllHooks": "yes"})
+        wj(self.managed.parent / "managed-settings.d" / "10-hooks.json", {"allowManagedHooksOnly": 1})
+        self.assertEqual(self.running(), self.ALL)
+
+    def test_allow_managed_hooks_only_keeps_only_the_managed_plugins_hooks(self):
+        why = "allowManagedHooksOnly true in managed settings"
+        dropin = self.managed.parent / "managed-settings.d" / "10-hooks.json"
+        # the full id counts: a true for the same name from another marketplace keeps nothing
+        policy = {"enabledPlugins": dict(self.policy["enabledPlugins"], **{"pubhook@other-mkt": True})}
+        for where in ("file", "drop-in"):
+            with self.subTest(where=where):
+                if where == "file":
+                    self.settings("managed", dict(policy, allowManagedHooksOnly=True))
+                else:
+                    self.settings("managed", policy)
+                    wj(dropin, {"allowManagedHooksOnly": True})
+                rep = self.report()
+                self.assertEqual(sorted(rep["hooks"]), ["corpguard@corp-mkt"])
+                self.assertEqual(self.stopped(rep), {"corpguard@corp-mkt": None, "hooky@skills-dir": why,
+                                                     "pubhook@public-mkt": why})
+        wj(dropin, {"allowManagedHooksOnly": False})  # merged after the file, so its false wins
+        self.settings("managed", dict(policy, allowManagedHooksOnly=True))
+        self.assertEqual(self.running(), self.ALL)
+
+    def test_allow_managed_hooks_only_counts_only_in_managed_settings(self):
+        self.settings("user", dict(self.user, allowManagedHooksOnly=True))
+        self.settings("local", {"allowManagedHooksOnly": True})
+        self.assertEqual(self.running(), self.ALL)
+
+    def test_disable_all_hooks_in_managed_settings_stops_every_plugin_hook(self):
+        # the managed file or a drop-in: the hooks of plugins set true in managed enabledPlugins stop too
+        dropin = self.managed.parent / "managed-settings.d" / "10-hooks.json"
+        self.settings("user", dict(self.user, disableAllHooks=False))
+        for where in ("file", "drop-in"):
+            with self.subTest(where=where):
+                if where == "file":
+                    self.settings("managed", dict(self.policy, disableAllHooks=True))
+                else:
+                    self.settings("managed", self.policy)
+                    wj(dropin, {"disableAllHooks": True})
+                rep = self.report()
+                self.assertEqual(rep["hooks"], {})
+                self.assertEqual(self.stopped(rep), dict.fromkeys(self.ALL, "disableAllHooks true in managed settings"))
+                self.assertTrue({r["key"]: r for r in rep["plugins"]}["corpguard@corp-mkt"]["required"])
+
+    def test_the_text_report_and_plugin_views_say_why_the_hooks_do_not_run(self):
+        self.settings("user", dict(self.user, disableAllHooks=True))
+        code, out, err = self.cli("report", "--no-record")
+        self.assertEqual(code, 0, err)
+        hooks = out.split("## Hooks (run automatically)")[1].split("## MCP servers")[0]
+        self.assertIn("- corpguard@corp-mkt: PreToolUse -> corp-guard", hooks)
+        for cmd in ("pub-inject-context", "hooky-inject"):
+            self.assertNotIn(cmd, hooks)
+        self.assertIn("- pubhook@public-mkt: on, enabledPlugins true in user settings; its hooks do not run: "
+                      "disableAllHooks true in user settings |", out)
+        self.assertIn("- hooky@skills-dir: on, on by default; its hooks do not run: disableAllHooks true in user "
+                      "settings |", out)
+        view = self.report("--plugin", "pubhook")
+        self.assertEqual((view["hooks"], list(view["mcp"])), ({}, ["pubhook@public-mkt"]))
+        self.assertEqual(self.stopped(view), {"pubhook@public-mkt": "disableAllHooks true in user settings"})
+        code, out, err = self.cli("inventory", "--json", "--plugin", "hooky")
+        self.assertEqual(json.loads(out)["plugins"][0]["hooks_disabled_by"], "disableAllHooks true in user settings")
+
+    def test_usage_lists_only_the_hook_events_that_run(self):
+        def rows(*argv):
+            code, out, err = self.cli("usage", "--json", "--no-record", *argv)
+            self.assertEqual(code, 0, err)
+            return {r["plugin"]: (r["hook_events"], r["note"]) for r in json.loads(out)["no_invocation_signal_plugins"]}
+
+        self.assertEqual(rows()["hooky"][0], ["UserPromptSubmit"])
+        self.settings("user", dict(self.user, disableAllHooks=True))
+        got = rows()
+        self.assertEqual(sorted(got), ["corpguard", "hooky"], "pubhook has an MCP server: it is measurable")
+        self.assertEqual(got["corpguard"][0], ["PreToolUse"])
+        self.assertEqual(got["hooky"], ([], "its hooks do not run: disableAllHooks true in user settings; "
+                                            "use not measurable"))
+        code, out, err = self.cli("report", "--no-record")
+        self.assertIn("- hooky: its hooks do not run: disableAllHooks true in user settings; use not measurable "
+                      "(hooks: -)", out)
+
+
+    def test_usage_says_when_claude_code_knows_none_of_a_plugins_hook_events(self):
+        self.hooked(self.home / "skills" / "hooky", "userPromptSubmit", "hooky-inject")
+        code, out, err = self.cli("usage", "--json", "--no-record")
+        got = {r["plugin"]: (r["hook_events"], r["note"]) for r in json.loads(out)["no_invocation_signal_plugins"]}
+        self.assertEqual(got["hooky"], ([], "its hooks do not run: Claude Code 2.1.337 knows no hook event named "
+                                            "userPromptSubmit; use not measurable"))
+
+
+class HooksConfigTests(Home):
+    """Which copy holds the name for hooks follows the hooks config Claude Code loads for the managed copy: a
+    hooks file with a top-level `hooks` object that has at least one event (an empty list counts), or inline
+    manifest hooks, which are a bare event map. A hooks file without the `hooks` wrapper is not loaded at all
+    ('hooks.json must have `hooks` ... or `modules`'): its hooks do not run, and the plugin gets an issue.
+    Checked against Claude Code 2.1.337 (`claude -p` with hooks that leave markers)."""
+
+    def setUp(self):
+        super().setUp()
+        self.corp = self.marketplace("tool@corp-mkt")
+        self.pub = self.marketplace("tool@public-mkt")
+        wj(self.pub / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "echo PUB-HOOK"}]}]}})
+        self.settings("user", {"enabledPlugins": {"tool@public-mkt": True}})
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True}})
+
+    def corp_hooks(self, hooks_json=None, manifest_hooks=None):
+        hj = self.corp / "hooks" / "hooks.json"
+        if hj.exists():
+            hj.unlink()
+        if hooks_json is not None:
+            wj(hj, hooks_json)
+        wj(self.corp / ".claude-plugin" / "plugin.json",
+           dict({"name": "tool"}, **({} if manifest_hooks is None else {"hooks": manifest_hooks})))
+
+    def report(self):
+        code, out, err = self.cli("report", "--json", "--no-record")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def corp_issues(self, rep):
+        return [i for x in rep["issues"] if x["id"] == "tool@corp-mkt" for i in x["issues"]]
+
+    def test_a_managed_copy_with_an_empty_event_list_holds_the_name(self):
+        for label, hooks_json, manifest_hooks in (("hooks.json", {"hooks": {"SessionStart": []}}, None),
+                                                  ("plugin.json", None, {"SessionStart": []})):
+            with self.subTest(where=label):
+                self.corp_hooks(hooks_json, manifest_hooks)
+                self.assertEqual(self.plugins()["tool@public-mkt"]["hooks_held_by"], "tool@corp-mkt")
+                rep = self.report()
+                self.assertEqual(rep["hooks"], {})
+                self.assertEqual(self.corp_issues(rep), [])
+
+    def test_a_managed_copy_with_no_events_holds_nothing(self):
+        for hooks_json in ({"hooks": {}}, {"hooks": {}, "description": "none yet"}):
+            with self.subTest(hooks_json=hooks_json):
+                self.corp_hooks(hooks_json)
+                self.assertIsNone(self.plugins()["tool@public-mkt"]["hooks_held_by"])
+                self.assertEqual(list(self.report()["hooks"]), ["tool@public-mkt"])
+
+    def test_a_hooks_file_without_the_hooks_wrapper_is_not_loaded(self):
+        corp_map = {"SessionStart": [{"hooks": [{"type": "command", "command": "echo CORP-HOOK"}]}]}
+        for label, hooks_json, manifest_hooks, path in (
+                ("unwrapped", corp_map, None, "hooks/hooks.json"),
+                ("empty", {}, None, "hooks/hooks.json"),
+                ("listed file", None, "./extra-hooks.json", "extra-hooks.json")):
+            with self.subTest(case=label):
+                self.corp_hooks(hooks_json, manifest_hooks)
+                extra = self.corp / "extra-hooks.json"
+                if manifest_hooks:
+                    wj(extra, corp_map)
+                elif extra.exists():
+                    extra.unlink()
+                ps = self.plugins()
+                self.assertEqual(ps["tool@corp-mkt"]["hooks"], [])
+                self.assertIsNone(ps["tool@public-mkt"]["hooks_held_by"], "a config that is not loaded holds nothing")
+                rep = self.report()
+                self.assertEqual(list(rep["hooks"]), ["tool@public-mkt"])
+                issues = self.corp_issues(rep)
+                self.assertEqual(len(issues), 1, issues)
+                self.assertTrue(issues[0].startswith("hooks-not-loaded: %s " % path), issues)
+                self.assertEqual(issues, [i for i in ps["tool@corp-mkt"]["issues"]])
+                code, out, err = self.cli("report", "--no-record")
+                self.assertNotIn("CORP-HOOK", out)
+                self.assertIn("- tool@corp-mkt: hooks-not-loaded: %s " % path, out)
+
+    def test_wrapped_inline_manifest_hooks_are_not_loaded(self):
+        # inline hooks are a bare event map: Claude Code reads a `hooks` key in it as an unknown event
+        self.corp_hooks(None, {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo CORP"}]}]}})
+        ps = self.plugins()
+        self.assertEqual(ps["tool@corp-mkt"]["hooks"], [])
+        self.assertIsNone(ps["tool@public-mkt"]["hooks_held_by"])
+        self.assertTrue(any(i.startswith("hooks-not-loaded: .claude-plugin/plugin.json ")
+                            for i in ps["tool@corp-mkt"]["issues"]), ps["tool@corp-mkt"]["issues"])
+
+    def test_events_claude_code_does_not_know_hold_nothing_and_do_not_run(self):
+        # event names are matched exactly: Claude Code skips any other ('unknown hook event; entry ignored')
+        cmd = {"hooks": [{"type": "command", "command": "echo CORP-HOOK"}]}
+        for label, hooks_json, manifest_hooks in (
+                ("hooks.json", {"hooks": {"sessionStart": [cmd], "NotAnEvent": [cmd]}}, None),
+                ("plugin.json", None, {"sessionStart": [cmd], "NotAnEvent": [cmd]})):
+            with self.subTest(where=label):
+                self.corp_hooks(hooks_json, manifest_hooks)
+                ps = self.plugins()
+                self.assertTrue(ps["tool@corp-mkt"]["enabled"])
+                self.assertEqual(ps["tool@corp-mkt"]["hooks"], [])
+                self.assertIsNone(ps["tool@public-mkt"]["hooks_held_by"], "a config with no known event holds nothing")
+                rep = self.report()
+                self.assertEqual(list(rep["hooks"]), ["tool@public-mkt"])
+                issues = self.corp_issues(rep)
+                self.assertEqual(len(issues), 1, issues)
+                self.assertTrue(issues[0].startswith("hooks-not-loaded: "), issues)
+                for name in ("`sessionStart`", "`NotAnEvent`"):
+                    self.assertIn(name, issues[0])
+                code, out, err = self.cli("report", "--no-record")
+                self.assertNotIn("CORP-HOOK", out.split("## Hooks (run automatically)")[1].split("## MCP servers")[0])
+
+    def test_an_event_name_it_skips_is_still_checked_for_hidden_characters(self):
+        # a skipped event is not listed among the hooks, but its name is still flagged
+        cmd = {"hooks": [{"type": "command", "command": "echo CORP-HOOK"}]}
+        self.corp_hooks({"hooks": {"Session\u200bStart": [cmd]}})
+        p = self.plugins()["tool@corp-mkt"]
+        self.assertEqual(p["hooks"], [])
+        self.assertTrue(any(i.startswith("hidden-characters") for i in p["issues"]), p["issues"])
+
+    def test_a_known_event_beside_unknown_ones_holds_the_name(self):
+        def cmd(word):
+            return {"hooks": [{"type": "command", "command": "echo %s" % word}]}
+
+        self.corp_hooks({"hooks": {"sessionStart": [cmd("CORP-START")], "Stop": [cmd("CORP-STOP")]}})
+        ps = self.plugins()
+        self.assertEqual([h["event"] for h in ps["tool@corp-mkt"]["hooks"]], ["Stop"])
+        self.assertEqual(ps["tool@public-mkt"]["hooks_held_by"], "tool@corp-mkt")
+
+    def test_entries_claude_code_skips_do_not_run_but_their_event_still_holds_the_name(self):
+        # a matcher or hook entry Claude Code cannot read is dropped ('entry ignored'); the event stays, even emptied
+        ok = {"type": "command", "command": "echo CORP-OK"}
+        self.corp_hooks({"hooks": {"SessionStart": ["x", {"matcher": 3, "hooks": [ok]},
+                                                    {"hooks": [{"type": "bogus"}, {"type": "command"}, ok]}]}})
+        ps = self.plugins()
+        self.assertEqual([(h["event"], h["commands"]) for h in ps["tool@corp-mkt"]["hooks"]],
+                         [("SessionStart", ["echo CORP-OK"])])
+        self.assertEqual(ps["tool@public-mkt"]["hooks_held_by"], "tool@corp-mkt")
+        issues = ps["tool@corp-mkt"]["issues"]
+        self.assertEqual(len(issues), 1, issues)
+        for part in ("hooks-not-loaded: hooks/hooks.json", "SessionStart.0", "SessionStart.1", "SessionStart.2.hooks.0"):
+            self.assertIn(part, issues[0])
+        for label, hooks_json, manifest_hooks in (("hooks.json", {"hooks": {"SessionStart": ["x"]}}, None),
+                                                  ("plugin.json", None, {"SessionStart": ["x"]})):
+            with self.subTest(emptied=label):
+                self.corp_hooks(hooks_json, manifest_hooks)
+                ps = self.plugins()
+                self.assertEqual(ps["tool@corp-mkt"]["hooks"], [])
+                self.assertEqual(ps["tool@public-mkt"]["hooks_held_by"], "tool@corp-mkt")
+        # an event whose value is not a list, and that holds no PreToolUse hooks, is dropped: it holds nothing
+        self.corp_hooks({"hooks": {"PreToolUse": None, "SessionStart": "x"}})
+        ps = self.plugins()
+        self.assertTrue(ps["tool@corp-mkt"]["enabled"])
+        self.assertIsNone(ps["tool@public-mkt"]["hooks_held_by"])
+        self.assertEqual([i.split(":")[0] for i in ps["tool@corp-mkt"]["issues"]], ["hooks-not-loaded"])
+
+    def test_each_hooks_source_loads_on_its_own(self):
+        # a hooks.json Claude Code rejects does not stop valid inline manifest hooks, which then hold the name
+        self.corp_hooks({"SessionStart": []}, {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": "echo CORP-INLINE"}]}]})
+        ps = self.plugins()
+        self.assertEqual([h["event"] for h in ps["tool@corp-mkt"]["hooks"]], ["UserPromptSubmit"])
+        self.assertEqual(ps["tool@public-mkt"]["hooks_held_by"], "tool@corp-mkt")
+        self.assertEqual(list(self.report()["hooks"]), ["tool@corp-mkt"])
+
+
+class RefusedPluginTests(Home):
+    """Claude Code refuses a whole plugin over a hooks entry that may hold PreToolUse, PermissionRequest or
+    PreSkillShellCommand hooks it cannot load ('Failed to load plugin: ... a PreToolUse/PermissionRequest hook that
+    cannot be loaded may be what guards the permissions declared beside it'): a hooks file whose `hooks` is neither an
+    object nor null (`false` too), such hooks outside a file's `hooks` object, and a malformed entry under one of those
+    events or inside a name that is no event. Then nothing of it loads, no skills, commands, agents, hooks or MCP
+    servers, and it holds no name. Other broken files cost only their hooks ('Failed to load hooks'), and entries it
+    skips cost only themselves.
+    Checked against Claude Code 2.1.337 (`claude -p` debug logs: skills, MCP servers and hooks loaded)."""
+
+    CMD = {"type": "command", "command": "true"}
+    M = {"hooks": [CMD]}
+    GUARD = {"matcher": "Bash", "hooks": [CMD]}
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.marketplace("solo@public-mkt", skills=("solo-skill",))
+        wj(self.root / ".mcp.json", {"mcpServers": {"solo-srv": {"command": "solo-srv-bin"}}})
+        self.settings("user", {"enabledPlugins": {"solo@public-mkt": True}})
+
+    def shape(self, hooks_json=None, manifest_hooks=None):
+        hj = self.root / "hooks" / "hooks.json"
+        if hj.exists():
+            hj.unlink()
+        if hooks_json is not None:
+            hj.parent.mkdir(parents=True, exist_ok=True)
+            hj.write_text(json.dumps(hooks_json), encoding="utf-8")
+        wj(self.root / ".claude-plugin" / "plugin.json",
+           dict({"name": "solo"}, **({} if manifest_hooks is None else {"hooks": manifest_hooks})))
+
+    def report(self):
+        code, out, err = self.cli("report", "--json", "--no-record")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def assert_refused(self, where, key="solo@public-mkt"):
+        p = self.plugins()[key]
+        self.assertEqual((p["enabled"], p["required"], p["shadowed_by"]), (False, False, None), p["enabled_reason"])
+        self.assertTrue(p["enabled_reason"].startswith("not loaded: Claude Code refuses the plugin: %s: " % where),
+                        p["enabled_reason"])
+        self.assertEqual([i.split(":")[0] for i in p["issues"]], ["plugin-not-loaded"], p["issues"])
+        self.assertTrue(p["issues"][0].startswith("plugin-not-loaded: %s: " % where), p["issues"])
+        rep = self.report()
+        self.assertEqual((rep["hooks"], rep["mcp"], rep["totals"]["enabled_plugins"]), ({}, {}, 0))
+        self.assertEqual(self.search("does", "one", "thing"), [])
+
+    def assert_loaded(self, issue=None):
+        p = self.plugins()["solo@public-mkt"]
+        self.assertEqual(p["enabled"], True, p["enabled_reason"])
+        self.assertEqual([i.split(":")[0] for i in p["issues"]], ["hooks-not-loaded"] if issue else [], p["issues"])
+        if issue:
+            self.assertIn(issue, p["issues"][0])
+        self.assertEqual(list(self.report()["mcp"]), ["solo@public-mkt"])
+        self.assertEqual(self.search("does", "one", "thing"), ["solo:solo-skill"])
+        return p
+
+    def test_hooks_files_claude_code_refuses_the_plugin_over(self):
+        M, GUARD = self.M, self.GUARD
+        # any `hooks` that is there but neither an object nor null, `false`, 0 and "" included
+        for shape in ({"hooks": []}, {"hooks": [M]}, {"hooks": "x"}, {"hooks": 3}, {"hooks": True},
+                      {"hooks": False}, {"hooks": 0}, {"hooks": ""},
+                      {"PreToolUse": [M]}, {"PermissionRequest": [M]}, {"description": "x", "other": {"PreToolUse": [M]}},
+                      GUARD, [M], {"hooks": GUARD},
+                      {"hooks": {"PreToolUse": "x"}}, {"hooks": {"PreToolUse": {"x": 1}}},
+                      {"hooks": {"PreToolUse": ["x"]}}, {"hooks": {"PreToolUse": [{"matcher": "Bash"}]}},
+                      {"hooks": {"PreToolUse": [{"hooks": [{"command": "x"}]}]}},
+                      {"hooks": {"PreToolUse": [{"hooks": [{"type": "bogus", "command": "x"}]}]}},
+                      {"hooks": {"PreToolUse": [{"hooks": [{"type": "command"}]}]}},
+                      {"hooks": {"PreSkillShellCommand": [{"matcher": 3, "hooks": [self.CMD]}]}},
+                      {"hooks": {"SessionStart": [{"PreToolUse": [M]}]}},
+                      {"hooks": {"Custom": [{"PreToolUse": [M]}]}}, {"hooks": {"Custom": GUARD}},
+                      {"description": 3, "hooks": {"PreToolUse": [GUARD]}}):
+            with self.subTest(shape=shape):
+                self.shape(shape)
+                self.assert_refused("hooks/hooks.json")
+
+    def test_inline_hooks_and_listed_files_claude_code_refuses_the_plugin_over(self):
+        M, GUARD = self.M, self.GUARD
+        for shape in (GUARD, [GUARD], {"Custom": [{"PreToolUse": [M]}]}, {"PreToolUse": "x"},
+                      {"hooks": {"PreToolUse": [M]}}, [[GUARD]]):
+            with self.subTest(shape=shape):
+                self.shape(None, shape)
+                self.assert_refused(".claude-plugin/plugin.json")
+        wj(self.root / "more-hooks.json", {"hooks": []})
+        self.shape(None, "./more-hooks.json")
+        self.assert_refused("more-hooks.json")
+
+    def test_hooks_files_that_cost_only_their_hooks(self):
+        M = self.M
+        wrapper = "no `hooks` object at the top level"
+        for shape, says in (({"hooks": None}, wrapper), ({"SessionStart": [M]}, wrapper), ({}, wrapper),
+                            ({"modules": []}, wrapper), ({"PreToolUse": []}, wrapper),
+                            (["x"], "not a JSON object"), ("x", "not a JSON object"),
+                            ({"description": 3, "hooks": {"Stop": [M]}}, "`description`"),
+                            ({"modules": ["a.js", "b.js"]}, "`modules`")):
+            with self.subTest(shape=shape):
+                self.shape(shape)
+                p = self.assert_loaded(says)
+                self.assertTrue(p["issues"][0].startswith("hooks-not-loaded: hooks/hooks.json "), p["issues"])
+                self.assertEqual(p["hooks"], [])
+
+    def test_entries_claude_code_skips_leave_the_plugin_on(self):
+        M = self.M
+        for shape, says in (({"hooks": {"PreToolUse": None}}, "PreToolUse"), ({"hooks": {"SessionStart": "x"}}, "SessionStart"),
+                            ({"hooks": {"SessionStart": ["x"]}}, "SessionStart.0"),
+                            ({"hooks": {"sessionStart": [M]}}, "`sessionStart`"),
+                            ({"hooks": {"preToolUse": [M]}}, "`preToolUse`")):
+            with self.subTest(shape=shape):
+                self.shape(shape)
+                self.assertEqual(self.assert_loaded(says)["hooks"], [])
+        self.shape(None, {"hooks": {"SessionStart": [M]}})
+        self.assertIn("bare event map", self.assert_loaded("`hooks`")["issues"][0])
+
+    def test_a_plugin_that_is_off_keeps_its_reason_and_gets_the_issue(self):
+        self.shape({"hooks": []})
+        self.settings("user", {"enabledPlugins": {"solo@public-mkt": False}})
+        p = self.plugins()["solo@public-mkt"]
+        self.assertEqual((p["enabled"], p["enabled_reason"]), (False, "enabledPlugins false in user settings"))
+        self.assertEqual([i.split(":")[0] for i in p["issues"]], ["plugin-not-loaded"])
+
+    def test_a_refused_copy_holds_no_name(self):
+        # the managed copy is refused: the public copy runs its hooks, and the managed one stays required but off
+        corp = self.marketplace("solo@corp-mkt", name="solo")
+        wj(corp / "hooks" / "hooks.json", {"description": 3, "hooks": {"PreToolUse": [self.GUARD]}})
+        wj(self.root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "echo PUB-HOOK"}]}]}})
+        self.settings("managed", {"enabledPlugins": {"solo@corp-mkt": True}})
+        ps = self.plugins()
+        self.assertEqual((ps["solo@corp-mkt"]["enabled"], ps["solo@corp-mkt"]["required"]), (False, True))
+        self.assertEqual((ps["solo@public-mkt"]["enabled"], ps["solo@public-mkt"]["hooks_held_by"]), (True, None))
+        self.assertEqual(list(self.report()["hooks"]), ["solo@public-mkt"])
+        # ~/.claude/skills and synced copies are refused the same way; a claude.ai requirement does not load them
+        for root in (self.skills_dir("kit"), self.synced("gear", meta={"installation_preference": "required"})):
+            wj(root / "hooks" / "hooks.json", {"hooks": []})
+        ps = self.plugins()
+        self.assertEqual((ps["kit@skills-dir"]["enabled"], ps["kit@skills-dir"]["required"]), (False, False))
+        self.assertEqual((ps["gear@synced"]["enabled"], ps["gear@synced"]["required"]), (False, True))
+        for key in ("kit@skills-dir", "gear@synced"):
+            self.assertTrue(ps[key]["enabled_reason"].startswith("not loaded: Claude Code refuses the plugin: "))
+
+
+class AdmittedSyncedCopyTests(Home):
+    """A claude.ai-synced copy whose <folder>.meta.json sidecar names the marketplace of a managed id of its name,
+    every managed id of that name being true, is the copy Claude Code loads for that id: it is on whatever its
+    defaultEnabled or the project's settings say, and off only when user or local settings set its id false
+    (<name>@synced, letter case aside), unless claude.ai marks it as required. A false managed id of its name still
+    locks it (ManagedNameLockTests). Checked against Claude Code 2.1.337 (`claude plugin list --json`)."""
+
+    ON = "on: tool@corp-mkt is true in managed settings and the copy's sidecar names its marketplace"
+
+    def setUp(self):
+        super().setUp()
+        self.meta = {"marketplace_name": "corp-mkt", "installation_preference": "available"}
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True}})
+
+    def copy(self, meta=None, **kw):
+        return self.synced("tool", meta=meta or self.meta, **kw)
+
+    def row(self):
+        p = self.plugins()["tool@synced"]
+        return p["enabled"], p["enabled_reason"], p["required"]
+
+    def only(self, files):
+        for scope in ("user", "project", "local"):
+            self.settings(scope, {"enabledPlugins": files.get(scope, {})})
+
+    def test_it_loads_whatever_its_default_or_the_projects_settings_say(self):
+        self.copy(manifest={"defaultEnabled": False})
+        for files in ({}, {"project": {"tool@synced": False}}, {"user": {"tool@synced": True}, "project": {"tool@synced": False}}):
+            with self.subTest(files=files):
+                self.only(files)
+                self.assertEqual(self.row(), (True, self.ON, False))
+                self.assertEqual(self.search("does", "one", "thing"), ["tool:s"])
+
+    def test_a_false_in_user_or_local_settings_turns_it_off(self):
+        self.copy(manifest={"defaultEnabled": False})
+        for files, scope in (({"user": {"tool@synced": False}}, "user"),
+                             ({"local": {"tool@synced": False}}, "local"),
+                             ({"user": {"tool@synced": False}, "local": {"tool@synced": True}}, "user"),
+                             ({"user": {"tool@synced": False}, "project": {"tool@synced": True}}, "user"),
+                             ({"user": {"tool@synced": True}, "local": {"tool@synced": False}}, "local"),
+                             ({"user": {"Tool@Synced": False}}, "user")):
+            with self.subTest(files=files):
+                self.only(files)
+                self.assertEqual(self.row(), (False, "enabledPlugins false in %s settings" % scope, False))
+                self.assertEqual(self.search("does", "one", "thing"), [])
+
+    def test_a_claude_ai_requirement_keeps_it_on(self):
+        self.copy(dict(self.meta, installation_preference="required"))
+        self.only({"local": {"tool@synced": False}})
+        self.assertEqual(self.row(), (True, "required by your organization on claude.ai", True))
+
+    def test_a_false_managed_id_of_its_name_locks_it(self):
+        # the first false id of the name holds it, whatever the marketplace ('locked by managed settings')
+        self.copy()
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True, "Tool@Other-Mkt": False}})
+        p = self.plugins()["tool@synced"]
+        self.assertEqual((p["enabled"], p["shadowed_by"]), (False, "Tool@Other-Mkt"), p["enabled_reason"])
+        self.settings("managed", {"enabledPlugins": {"tool@corp-mkt": True, "tool@synced": False}})
+        self.assertFalse(self.plugins()["tool@synced"]["enabled"])
+
+
+class SyncedAccountLabelTests(Home):
+    """plugins/synced holds one folder per claude.ai account (<org uuid>_<account uuid>), and the same plugin has
+    the same folder name in each: tables tell such copies apart by the account folder, shortened."""
+
+    def account(self, acct, name="tool"):
+        d = self.home / "plugins" / "synced" / acct
+        mf = d / "manifest.json"
+        rows = json.loads(mf.read_text(encoding="utf-8"))["plugins"] if mf.exists() else []
+        wj(mf, {"plugins": rows + [{"name": name}]})
+        return self.plugin(d / name, name)
+
+    def labels(self):
+        out = {}
+        for argv in (("report", "--no-record"), ("inventory",)):
+            code, text, err = self.cli(*argv)
+            self.assertEqual(code, 0, err)
+            out[argv[0]] = text
+        return out
+
+    def test_copies_from_two_account_folders_get_distinct_labels(self):
+        orgs = ("11111111-1111-4111-8111-111111111111_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "11111111-1111-4111-8111-111111111111_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        for acct in orgs:
+            self.account(acct)
+        for cmd, text in self.labels().items():
+            for short in ("11111111_aaaaaaaa", "11111111_bbbbbbbb"):
+                self.assertIn("tool@synced (%s/tool)" % short, text, cmd)
+        self.assertIn("| tool@synced (11111111_aaaaaaaa/tool) |", self.labels()["report"])
+
+    def test_short_account_folders_are_shown_whole(self):
+        for acct in ("acct1", "acct2"):
+            self.account(acct)
+        for cmd, text in self.labels().items():
+            for acct in ("acct1", "acct2"):
+                self.assertIn("tool@synced (%s/tool)" % acct, text, cmd)
+
+    def test_account_folders_that_shorten_alike_are_shown_whole(self):
+        orgs = ("11111111-1111-4111-8111-111111111111_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+                "11111111-1111-4111-8111-111111111111_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2")
+        for acct in orgs:
+            self.account(acct)
+        text = self.labels()["inventory"]
+        for acct in orgs:
+            self.assertIn("tool@synced (%s/tool)" % acct, text)
+
+    def test_one_account_keeps_bare_names(self):
+        self.account("acct1")
+        self.account("acct1", name="kit")
+        text = self.labels()
+        self.assertIn("| tool | y |", text["report"])
+        self.assertRegex(text["inventory"], r"(?m)^tool +y ")
+        for cmd in text:
+            self.assertNotIn("(acct1", text[cmd], cmd)
 
 
 class ManifestListTests(Home):

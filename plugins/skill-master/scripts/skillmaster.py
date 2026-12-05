@@ -1118,10 +1118,23 @@ class Settings:
 
     @property
     def managed_keys(self):
-        out = set()
+        return set(self.managed_entries)
+
+    @property
+    def managed_entries(self):
+        """managed enabledPlugins, the file and then its drop-ins merged key by key: plugin id -> value."""
+        out = {}
         for scope, d in self.layers:
             if scope == "managed" and isinstance(d.get("enabledPlugins"), dict):
                 out.update(d["enabledPlugins"])
+        return out
+
+    def managed_value(self, key, valid):
+        """A single-valued key as managed settings alone set it (the file, then its drop-ins), or None."""
+        out = None
+        for scope, d in self.layers:
+            if scope == "managed" and key in d and valid(d[key]):
+                out = d[key]
         return out
 
 
@@ -1461,44 +1474,271 @@ def _plugin_json(path, root, issues, bom="utf8"):
 _HOOKS_BOM = "its hooks do not run and the plugin may fail to load"
 _MCP_BOM = "none of its MCP servers load"
 
+# The hook events of Claude Code 2.1.337. It skips hooks under any other name, letter case included ('unknown
+# hook event; entry ignored'). An event that a later version adds is not in this list: the messages name the version.
+HOOK_EVENTS_VERSION = "2.1.337"
+HOOK_EVENTS = frozenset((
+    "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "Notification", "UserPromptSubmit",
+    "UserPromptExpansion", "SessionStart", "SessionEnd", "Stop", "StopFailure", "Interrupt", "SubagentStart",
+    "SubagentStop", "PreCompact", "PostCompact", "PreModelSwitch", "PostModelSwitch", "PermissionRequest",
+    "PermissionDenied", "Setup", "TeammateIdle", "TaskCreated", "TaskCompleted", "Elicitation", "ElicitationResult",
+    "ConfigChange", "WorktreeCreate", "WorktreeRemove", "InstructionsLoaded", "CwdChanged", "FileChanged",
+    "DirectoryAdded", "MessageDisplay", "PreSkillShellCommand"))
+# Hooks under these events can block a tool or answer a permission prompt, so one may guard the permissions declared
+# beside it: Claude Code refuses the whole plugin over such a hook it cannot load, rather than skip it.
+_GUARD_EVENTS = frozenset(("PreToolUse", "PermissionRequest", "PreSkillShellCommand"))
+_GUARDS = "PreToolUse/PermissionRequest/PreSkillShellCommand"
+# hook entry type -> the fields it must give as strings
+_HOOK_TYPES = {"command": ("command",), "prompt": ("prompt",), "agent": ("prompt",), "http": ("url",),
+               "mcp_tool": ("server", "tool")}
+_REFUSED = ("Claude Code refuses the whole plugin over a hooks entry it cannot load that may hold %s hooks, so none "
+            "of its skills, commands, agents, hooks or MCP servers load until the entry is fixed or removed" % _GUARDS)
+
+
+def _json_kind(v):
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "a boolean"
+    if isinstance(v, (int, float)):
+        return "a number"
+    if isinstance(v, str):
+        return "a string"
+    return "a list" if isinstance(v, list) else "an object"
+
+
+def _guard_keys(x):
+    """Whether object `x` has a PreToolUse, PermissionRequest or PreSkillShellCommand key whose value is not null
+    or an empty list."""
+    return isinstance(x, dict) and any(k in _GUARD_EVENTS and v is not None and v != [] for k, v in x.items())
+
+
+def _matcher_like(x):
+    """Whether `x` is shaped like one matcher ({"matcher": ..., "hooks": [...]}) rather than an event map."""
+    if not isinstance(x, dict) or ("matcher" not in x and any(k in HOOK_EVENTS for k in x)):
+        return False
+    h = x.get("hooks")
+    if isinstance(h, list):
+        return len(h) > 0
+    return isinstance(h, dict) and ("matcher" in x or isinstance(h.get("type"), str))
+
+
+def _holds_guard(x, depth=3, matchers=True, in_hooks_list=False):
+    """Whether `x`, `depth` levels down, holds PreToolUse/PermissionRequest/PreSkillShellCommand hooks, or (with
+    `matchers`) something shaped like a matcher outside an event."""
+    if _guard_keys(x) or (matchers and _matcher_like(x)):
+        return True
+    if depth == 0 or not isinstance(x, (dict, list)):
+        return False
+    if isinstance(x, list):
+        return any(_holds_guard(v, depth - 1, matchers, in_hooks_list) for v in x)
+    if in_hooks_list and isinstance(x.get("type"), str):
+        return False
+    return any(_holds_guard(v, depth - 1, matchers and k not in HOOK_EVENTS, k == "hooks" and isinstance(v, list))
+               for k, v in x.items())
+
+
+def _has_guard(x):
+    return _matcher_like(x) or (isinstance(x, list) and any(_has_guard(v) for v in x)) or _guard_keys(x)
+
+
+def _top_level_guard(x):
+    """Whether a hooks file declares PreToolUse/PermissionRequest/PreSkillShellCommand hooks outside its `hooks`."""
+    return isinstance(x, dict) and (_guard_keys(x) or any(
+        k != "hooks" and _holds_guard(v, 3, k not in HOOK_EVENTS) for k, v in x.items()))
+
+
+def _hook_entry_problem(h):
+    """Why Claude Code cannot load hook entry `h`, or None. Optional fields other than timeout are not checked."""
+    if not isinstance(h, dict):
+        return "a hook entry must be an object, not %s" % _json_kind(h)
+    t = h.get("type")
+    if not isinstance(t, str):
+        return 'a hook entry has no "type"' if "type" not in h else 'a hook entry\'s "type" must be a string'
+    if t not in _HOOK_TYPES:
+        return 'unknown hook type "%s"' % one_line(t, 40)
+    for f in _HOOK_TYPES[t]:
+        if not isinstance(h.get(f), str):
+            return "a %s hook needs a string `%s`" % (t, f)
+    to = h.get("timeout")
+    if "timeout" in h and (isinstance(to, bool) or not isinstance(to, (int, float)) or to <= 0):
+        return "a %s hook's `timeout` must be a positive number" % t
+    return None
+
+
+def _clean_matchers(event, groups):
+    """Claude Code's reading of one event's list of matchers: (the matchers it keeps, with the hook entries it
+    keeps; what it skips; what it refuses the plugin over). A matcher or entry it cannot read is skipped ('entry
+    ignored'), or under a PreToolUse/PermissionRequest/PreSkillShellCommand event makes it refuse the plugin, as does
+    any matcher that itself holds such hooks."""
+    guard, ev = event in _GUARD_EVENTS, one_line(event, 60)
+    kept, skipped, refused = [], [], []
+    for i, m in enumerate(groups):
+        where, bad = "%s.%d" % (ev, i), refused if guard else skipped
+        if _holds_guard(m, 3, matchers=False):
+            refused.append("%s holds %s hooks where a matcher was expected" % (where, _GUARDS))
+        elif not isinstance(m, dict):
+            bad.append("%s: a matcher must be an object, not %s" % (where, _json_kind(m)))
+        elif not isinstance(m.get("hooks"), list):
+            bad.append("%s: a matcher's `hooks` must be a list of hook entries" % where)
+        elif "matcher" in m and not isinstance(m["matcher"], str):
+            bad.append("%s: `matcher` must be a string" % where)
+        else:
+            problems = [_hook_entry_problem(h) for h in m["hooks"]]
+            bad.extend("%s.hooks.%d: %s" % (where, j, why) for j, why in enumerate(problems) if why)
+            kept.append(dict(m, hooks=[h for h, why in zip(m["hooks"], problems) if not why]))
+    return kept, skipped, refused
+
+
+def _clean_event_map(events, inline=False):
+    """Claude Code's reading of an event map, a hooks file's `hooks` object or inline plugin.json hooks: (the
+    events it keeps, each with the matchers it keeps; what it skips; what it refuses the plugin over). It keeps a
+    known event whose value is a list, even one it empties, and skips any other event that holds no
+    PreToolUse/PermissionRequest/PreSkillShellCommand hooks. Checked against Claude Code 2.1.337."""
+    if _matcher_like(events) or (isinstance(events, list) and any(_matcher_like(x) for x in events)):
+        return {}, [], ["`hooks` must be an object mapping event names to matcher lists, not %s"
+                        % ("a list of matchers" if isinstance(events, list) else "a single matcher")]
+    if not isinstance(events, dict):
+        return {}, [], []
+    kept, skipped, refused = {}, [], []
+    for event, groups in events.items():
+        ev = one_line(event, 60)
+        if event not in HOOK_EVENTS:
+            if _holds_guard(groups, 3, matchers=not isinstance(groups, list)):
+                refused.append("`%s` is not a hook event, but it holds %s hooks" % (ev, _GUARDS))
+            elif inline and event == "hooks":
+                skipped.append("`hooks` is not a hook event: inline plugin.json hooks are a bare event map")
+            else:
+                skipped.append("`%s` is not a hook event of Claude Code %s" % (ev, HOOK_EVENTS_VERSION))
+        elif not isinstance(groups, list):
+            if (event in _GUARD_EVENTS and groups is not None) or _holds_guard(groups, 3, matchers=False):
+                refused.append("%s must be a list of matchers, not %s" % (ev, _json_kind(groups)))
+            else:
+                skipped.append("%s is %s, not a list of matchers" % (ev, _json_kind(groups)))
+        else:
+            matchers, s, r = _clean_matchers(event, groups)
+            kept[event] = matchers
+            skipped += s
+            refused += r
+    return kept, skipped, refused
+
+
+def _hooks_file_failure(data):
+    """Why Claude Code loads none of the hooks of a hooks file it does not refuse ('Failed to load hooks'), or None.
+    A file with a single `modules` path loads a hooks module instead, which is not read here."""
+    if not isinstance(data, dict):
+        return "is not a JSON object"
+    if "description" in data and not isinstance(data["description"], str):
+        return "has a `description` that is not a string"
+    mods = data.get("modules")
+    if "modules" in data and not (isinstance(mods, list) and all(isinstance(m, str) for m in mods)):
+        return "has a `modules` value that is not a list of paths"
+    if mods and len(mods) > 1:
+        return "names more than one hooks module in `modules`"
+    if data.get("hooks") is None and not mods:
+        return "has no `hooks` object at the top level"
+    return None
+
+
+def _some(problems, n=5):
+    return "; ".join(problems[:n]) + ("; and %d more" % (len(problems) - n) if len(problems) > n else "")
+
 
 def _plugin_hooks(root, pj, issues=None):
+    """(hooks, config, refused, unknown): the hook entries Claude Code loads from a plugin's hooks/hooks.json, the
+    files its plugin.json `hooks` lists and inline plugin.json hooks; whether it loads a hooks config at all; why it
+    refuses the whole plugin, or None; and the event names it skips as no hook event. A file holds its events under
+    a top-level `hooks` object; inline hooks are a bare event map. Each source loads on its own: a file that fails
+    costs its hooks (an issue says why), and an event Claude Code does not know, or a matcher or entry it cannot
+    read, is skipped. A config with any known event, even an empty list, takes the plugin name for hooks
+    (_resolve_name_conflicts). Claude Code refuses the plugin, and nothing of it loads, over a hooks entry it cannot
+    load that may hold PreToolUse, PermissionRequest or PreSkillShellCommand hooks: a file's `hooks` that is neither
+    an object nor null (`false` too), such hooks outside it, or a malformed entry under one of those events or
+    inside a name that is no event. Checked against Claude Code 2.1.337."""
     issues = [] if issues is None else issues
-    sources = []
+    maps, skips, refused = [], [], []  # what loads; (source, what it skips, unknown events); why it refuses
+
+    def refuse(src, why):
+        refused.append("%s: %s" % (src, one_line(why, 240)))
+
+    def from_file(path):
+        src = _rel(path, root)
+        data = _component_json(path, root, _HOOKS_BOM, issues)
+        if data is None:
+            return
+        if _top_level_guard(data) or _matcher_like(data):
+            return refuse(src, "it declares %s hooks at its top level, outside its `hooks` object" % _GUARDS)
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if hooks is not None and not isinstance(hooks, dict):
+            return refuse(src, "`hooks` must be an object mapping event names to matcher lists, not %s"
+                          % _json_kind(hooks))
+        events, skipped, bad = _clean_event_map(hooks)
+        if bad:
+            return refuse(src, bad[0])
+        failure = _hooks_file_failure(data)
+        if failure and (_has_guard(events) or _has_guard(data)):
+            return refuse(src, "it %s and holds %s hooks or matchers" % (failure, _GUARDS))
+        if failure:
+            hint = " Put the event map under a \"hooks\" key." if "JSON object" in failure or "`hooks`" in failure else ""
+            issues.append("hooks-not-loaded: %s %s, so Claude Code loads none of its hooks.%s" % (src, failure, hint))
+            return
+        maps.append(events)
+        skips.append((src, skipped, [e for e in hooks or () if e not in HOOK_EVENTS]))
+
+    manifest = ".claude-plugin/plugin.json"
+    inline = pj.get("hooks")
+    sources = inline if isinstance(inline, list) else [inline] if inline else []
+    # plugin.json is read before any hooks file
+    if isinstance(inline, list) and any(isinstance(s, list) and _has_guard(s) for s in inline):
+        refuse(manifest, "a list inside its `hooks` list holds %s hooks or matchers" % _GUARDS)
+    cleaned = {}
+    for n, s in enumerate(sources):
+        if isinstance(s, dict) and not refused:
+            events, skipped, bad = _clean_event_map(s, inline=True)
+            if bad:
+                refuse(manifest, bad[0])
+            cleaned[n] = (events, skipped, [e for e in s if e not in HOOK_EVENTS])
     default = root / "hooks" / "hooks.json"
     seen = set()
-    if default.is_file():
-        sources.append(_component_json(default, root, _HOOKS_BOM, issues))
+    if default.is_file() and not refused:
+        from_file(default)
         seen.add(str(default.resolve()))
-    for s in as_list(pj.get("hooks")):
-        if isinstance(s, dict):
-            sources.append(s)
+    for n, s in enumerate(sources):
+        if refused:
+            break
+        if n in cleaned:
+            maps.append(cleaned[n][0])
+            skips.append((manifest,) + cleaned[n][1:])
         elif isinstance(s, str):
             p = _resolve_rel(root, s)
             key = str(p.resolve()) if p.exists() else str(p)
             if key not in seen and p.is_file():
                 seen.add(key)
-                sources.append(_component_json(p, root, _HOOKS_BOM, issues))
+                from_file(p)
+        elif s is None or isinstance(s, list):
+            issues.append("hooks-not-loaded: %s lists %s in its `hooks` list, where a path or an event map belongs, "
+                          "so Claude Code loads no hooks from it." % (manifest, _json_kind(s)))
+    if refused:
+        issues.append("plugin-not-loaded: %s. %s." % (refused[0], _REFUSED))
+        return [], False, refused[0], []
+    for src, skipped, _ in skips:
+        if skipped:
+            issues.append("hooks-not-loaded: %s has hooks Claude Code skips (%s)." % (src, _some(skipped)))
     out, raw = [], []
-    for src in sources:
-        if not isinstance(src, dict):
-            continue
-        events = src["hooks"] if isinstance(src.get("hooks"), dict) else src
+    for events in maps:
         for event, groups in events.items():
-            if not isinstance(groups, list):
-                continue
             for g in groups:
-                if not isinstance(g, dict):
-                    continue
                 cmds = []
-                for h in as_list(g.get("hooks")):
-                    if isinstance(h, dict):
-                        c = h.get("command") or h.get("prompt") or h.get("url") or h.get("type") or ""
-                        raw.append(text_of(c))
-                        cmds.append(shown(c, 240, long_tokens=True))
-                out.append({"event": event, "matcher": text_of(g.get("matcher")), "commands": cmds})
-    _flag_hidden(issues, ("hooks", [h["event"] for h in out] + [h["matcher"] for h in out], False), ("hooks", raw, True))
-    return out
+                for h in g["hooks"]:
+                    c = h.get("command") or h.get("prompt") or h.get("url") or h.get("type") or ""
+                    raw.append(text_of(c))
+                    cmds.append(shown(c, 240, long_tokens=True))
+                if cmds:
+                    out.append({"event": event, "matcher": text_of(g.get("matcher")), "commands": cmds})
+    unknown = list(dict.fromkeys(str(e) for _, _, names in skips for e in names))
+    _flag_hidden(issues, ("hooks", [h["event"] for h in out] + [h["matcher"] for h in out] + unknown, False),
+                 ("hooks", raw, True))
+    return out, any(maps), None, unknown
 
 
 def _plugin_mcp(root, pj, issues=None):
@@ -1591,7 +1831,7 @@ def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
         if agents is None or (p.suffix == ".md" and p.is_file()):
             for f in _md_files(p):
                 add(f, "agent", p)
-    hooks, mcp = _plugin_hooks(root, pj, issues), _plugin_mcp(root, pj, issues)
+    (hooks, hooks_config, refused, unknown_events), mcp = _plugin_hooks(root, pj, issues), _plugin_mcp(root, pj, issues)
     _flag_hidden(issues, ("name and version", [name, text_of(pj.get("version"))], False),
                  ("description", [text_of(pj.get("description"))], True))
     return {
@@ -1603,6 +1843,10 @@ def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
         "required": False,
         "shadowed_by": None,
         "hooks_held_by": None,
+        "hooks_disabled_by": None,
+        "_hooks_config": hooks_config,
+        "_refused": refused,  # why Claude Code refuses to load the plugin at all, or None
+        "_unknown_events": unknown_events,  # event names in its hooks that Claude Code skips
         "_default_enabled": pj.get("defaultEnabled") is not False,
         "version": text_of(pj.get("version")),
         "description": shown(pj.get("description") or extra.get("catalog_description") or ""),
@@ -1763,7 +2007,9 @@ def discover_plugins(ctx, settings):
                         _set_state(p, True, "required by your organization on claude.ai", True)
                     else:
                         _set_state(p, *_settings_state(settings, p, *_manifest_default(p)))
-                    p["_rank"] = 3
+                    p["_rank"], p["_claude_ai_required"] = 3, required
+                    # the marketplace the sidecar gives lets the copy past a managed id of its name (_managed_lock)
+                    p["_attributed_marketplace"] = meta.get("marketplace_name")
                     plugins.append(p)
     proot = plugins_root(ctx)
     in_place = _in_place_plugins(proot)
@@ -1791,8 +2037,17 @@ def discover_plugins(ctx, settings):
         }, settings.desc_cap)
         installed_for = None if covering else ", ".join(sorted({str(e.get("projectPath")) for e in recs if e.get("projectPath")}))
         _set_state(p, *_marketplace_state(settings, key, bool(covering), key in in_place, installed_for))
-        p["_rank"] = 1
+        # Claude Code loads it, on or off, when a settings file names it and it is here (_resolve_name_conflicts)
+        p["_rank"], p["_held"] = 1, key in settings.enabled and bool(covering or key in in_place)
         plugins.append(p)
+    # in-place plugins set false: Claude Code loads them off, so their names are held, but lists none of them
+    holders = []
+    for key in sorted(k for k in in_place if k not in records and k in settings.enabled and not settings.enabled[k][0]):
+        p = load_plugin(in_place[key], key.split("@", 1)[1], {"key": key, "marketplace": key.split("@", 1)[1]},
+                        settings.desc_cap)
+        _set_state(p, False, "enabledPlugins false in %s settings" % settings.enabled[key][1])
+        p["_rank"], p["_held"] = 1, True
+        holders.append(p)
     cache = proot / "cache"
     if not records and cache.is_dir():  # older layouts: cache/<marketplace>/<plugin>/<version>/
         for pdir in sorted(cache.glob("*/*")):
@@ -1804,7 +2059,7 @@ def discover_plugins(ctx, settings):
                 p = load_plugin(v, pdir.parent.name, {"key": pdir.name + "@" + pdir.parent.name,
                                                       "marketplace": pdir.parent.name}, settings.desc_cap)
                 _set_state(p, *_marketplace_state(settings, p["key"], True, False, None))
-                p["_rank"] = 1
+                p["_rank"], p["_held"] = 1, p["key"] in settings.enabled
                 plugins.append(p)
     skills_root = ctx.claude_home / "skills"
     if skills_root.is_dir():
@@ -1819,20 +2074,107 @@ def discover_plugins(ctx, settings):
         if p["path"] not in seen:
             seen.add(p["path"])
             uniq.append(p)
-    _resolve_name_conflicts(uniq, settings)
+    _resolve_name_conflicts(uniq, settings, holders)
+    _hook_policy(uniq, settings)
     return uniq
 
 
-def _resolve_name_conflicts(plugins, settings):
+# pseudo-marketplaces of plugins that come from no marketplace: none lets a copy past a managed id of its name
+_RESERVED_MARKETPLACES = frozenset(("inline", "builtin", "skills-dir", "synced", "claude-plugin-test"))
+
+
+def _fold(name):
+    """A plugin or marketplace name as Claude Code compares them: NFC, lower case."""
+    import unicodedata
+    return unicodedata.normalize("NFC", str(name)).lower()
+
+
+def _managed_lock(p, entries):
+    """How the ids in managed enabledPlugins (`entries`, id -> bool) treat skills-dir or synced copy `p`: (None, None)
+    when none has its name, else ("locked", id) or ("admitted", id). Every id with a true or false value holds the
+    name before its '@' (letter case aside), installed or not, so Claude Code loads no ~/.claude/skills or synced copy
+    of that name, the copy whose own id it is included (plugins/loading.md#name-conflicts, item 1); the first false
+    id holds it, else the first id. A synced copy is admitted instead when every id of its name is true and one of
+    them names the marketplace its <folder>.meta.json sidecar gives. Checked against Claude Code 2.1.337: 'already
+    taken by managed settings' and 'locked by managed settings'."""
+    name = _fold(p["name"])
+    same = [(k, v) for k, v in entries.items() if _fold(k.split("@", 1)[0]) == name]
+    if not same:
+        return None, None
+    off = next((k for k, v in same if not v), None)
+    if off is not None:
+        return "locked", off
+    mkt = p.get("_attributed_marketplace")
+    if p["_rank"] == 3 and isinstance(mkt, str):
+        for k, _ in same:
+            m = _fold(k.split("@", 1)[1])
+            if m not in _RESERVED_MARKETPLACES and m == _fold(mkt):
+                return "admitted", k
+    return "locked", same[0][0]
+
+
+def _synced_false(settings, name):
+    """The scope, user or local, whose enabledPlugins sets the synced id of `name` false, letter case aside
+    (<name>@synced, or <name>@inline), or None. The project's settings do not count."""
+    name = _fold(name)
+    for want in ("user", "local"):
+        for scope, d in settings.layers:
+            ep = d.get("enabledPlugins") if scope == want else None
+            for k, v in (ep.items() if isinstance(ep, dict) else ()):
+                if v is False and "@" in k and _fold(k.rsplit("@", 1)[0]) == name \
+                        and _fold(k.rsplit("@", 1)[1]) in ("synced", "inline"):
+                    return want
+    return None
+
+
+def _resolve_name_conflicts(plugins, settings, holders=()):
     """When enabled plugins of different origins share a manifest name, Claude Code loads one: an id listed
     in managed enabledPlugins, then an installed marketplace plugin, then a skills-dir plugin, then a synced
-    one; the others are not loaded (code.claude.com/docs/en/plugins/loading.md#name-conflicts). Two marketplace
-    copies both load, also when managed settings list one of them, but only one runs its hooks: the managed
-    one, which holds the name ('Hooks when two enabled plugins share a name'), so `hooks_held_by` names it on the
-    other copy when both copies have hooks (hooks.json and manifest hooks are one config, and Claude Code passes over
-    a copy with none before it takes the name, so a managed copy without hooks holds nothing). Without a managed
-    entry the copy loaded first holds it, which the files do not show."""
+    one; the others are not loaded (code.claude.com/docs/en/plugins/loading.md#name-conflicts). First, a synced copy
+    that a managed id admits (_managed_lock) is on unless user or local settings set its own id false, whatever its
+    defaultEnabled or the project's settings say, and a plugin Claude Code refuses (_plugin_hooks) is off and holds
+    no name. A managed id holds its name even when no copy of it loads (_managed_lock). A marketplace plugin that
+    Claude Code loads but leaves off, one that a settings file of any scope names and that is installed for this
+    project or served in place (`holders` has the in-place ones it does not list), holds its exact manifest name,
+    letter case included, against ~/.claude/skills copies ('already taken by an installed plugin'). Two marketplace
+    copies both load, also when managed settings list one of them, but only one runs its hooks: the managed one,
+    which holds the name ('Hooks when two enabled plugins share a name'), so `hooks_held_by` names it on the other
+    copy when that copy has hooks and Claude Code loads a hooks config for the managed one (_plugin_hooks: any known
+    event, even an empty list; Claude Code passes over a copy without one before it takes the name). Without a
+    managed entry the copy loaded first holds it, which the files do not show. Checked against Claude Code 2.1.337."""
     managed = settings.managed_keys
+    entries = {k: v for k, v in settings.managed_entries.items() if isinstance(v, bool) and "@" in k}
+    if not settings.sync_off("syncClaudeAiPlugins"):
+        for p in plugins:
+            outcome, by = _managed_lock(p, entries) if p["_rank"] == 3 else (None, None)
+            if outcome == "admitted" and not p["_claude_ai_required"]:
+                off = _synced_false(settings, p["name"])
+                if off:
+                    _set_state(p, False, "enabledPlugins false in %s settings" % off)
+                else:
+                    _set_state(p, True, "on: %s is true in managed settings and the copy's sidecar names its "
+                                        "marketplace" % by)
+    for p in plugins:
+        if p["_refused"] and p["enabled"]:
+            _set_state(p, False, "not loaded: Claude Code refuses the plugin: %s" % p["_refused"], p["required"])
+    held = {}  # exact manifest name -> a marketplace plugin Claude Code loads but leaves off
+    for p in list(plugins) + list(holders):
+        if p["_rank"] == 1 and p["_held"] and not p["enabled"] and not p["_refused"]:
+            held.setdefault(p["name"], p["key"])
+    on = {p["name"] for p in plugins if p["enabled"] and p["_rank"] == 1}
+    for p in plugins:
+        if not p["enabled"] or p["_rank"] not in (2, 3):
+            continue
+        outcome, by = _managed_lock(p, entries)
+        if outcome == "locked":
+            reason = "not loaded: %s in managed settings holds the plugin name" % by
+        elif p["_rank"] == 2 and p["name"] in held and p["name"] not in on:
+            by = held[p["name"]]
+            reason = "not loaded: %s, an installed plugin, holds the plugin name" % by
+        else:
+            continue
+        _set_state(p, False, reason, p.get("_claude_ai_required", False))
+        p["shadowed_by"] = by
     groups = defaultdict(list)
     for p in plugins:
         if p["enabled"]:
@@ -1842,12 +2184,36 @@ def _resolve_name_conflicts(plugins, settings):
         winner = next(p for r, p in same if r == best)
         for r, p in same:
             if r > best and p["_rank"] == 1 and winner["_rank"] == 1:
-                if p["hooks"] and winner["hooks"]:
+                if p["hooks"] and winner["_hooks_config"]:
                     p["hooks_held_by"] = winner["key"]
             elif r > best:
                 _set_state(p, False, "not loaded: Claude Code loads %s instead (same plugin name)" % winner["key"],
                            p["required"])
                 p["shadowed_by"] = winner["key"]
+
+
+def _hook_policy(plugins, settings):
+    """`hooks_disabled_by` on each plugin that is on but whose hooks disableAllHooks or allowManagedHooksOnly
+    stop (code.claude.com/docs/en/settings-reference.md). disableAllHooks takes the value of the highest-precedence
+    file that sets a boolean, so a later scope's false overrides an earlier true. A true from managed settings stops
+    every plugin's hooks; a true from another file, or allowManagedHooksOnly true in managed settings, keeps only the
+    hooks of plugins set true in managed enabledPlugins, by their full plugin@marketplace id. The plugins stay on.
+    Checked against Claude Code 2.1.337."""
+    def is_bool(v):
+        return isinstance(v, bool)
+
+    off, scope = settings.value_at("disableAllHooks", is_bool)
+    if off and scope == "managed":
+        why, keep = "disableAllHooks true in managed settings", False
+    elif settings.managed_value("allowManagedHooksOnly", is_bool):
+        why, keep = "allowManagedHooksOnly true in managed settings", True
+    elif off:
+        why, keep = "disableAllHooks true in %s settings" % scope, True
+    else:
+        return
+    for p in plugins:
+        if p["enabled"] and p["hooks"] and not (keep and _forced_on(settings.enabled.get(p["key"]))):
+            p["hooks_disabled_by"] = why
 
 
 def standalone_items(ctx, issues=None, sync_skills=True, desc_cap=LISTING_DESC_CAP):
@@ -2927,16 +3293,27 @@ def usage_stats(events, inv, days, counters=None):
 
     enabled_plugins = [p for p in plugins if p["enabled"]]
     measurable = [p["name"] for p in enabled_plugins if invocable(p)]
-    # a name once, however many copies of it are on, with the hook events of each copy whose hooks run
-    hook_only = defaultdict(set)
+    # a name once, however many copies of it are on, with the hook events of each copy whose hooks run, and why
+    # the hooks of the other copies do not
+    hook_only, stopped = defaultdict(set), defaultdict(list)
     for p in enabled_plugins:
         if p["name"] not in measurable and p["name"] not in per_plugin:
-            hook_only[p["name"]].update(h["event"] for h in (p.get("hooks") or []) if not p.get("hooks_held_by"))
+            events = hook_only[p["name"]]  # the name is listed even when none of its hooks run
+            why = p.get("hooks_disabled_by") or (p.get("hooks_held_by") and "%s holds the plugin name" % p["hooks_held_by"])
+            if why and p.get("hooks"):
+                stopped[p["name"]].append(why)
+            else:
+                events.update(h["event"] for h in (p.get("hooks") or []))
+                if not p.get("hooks") and p.get("_unknown_events"):
+                    stopped[p["name"]].append("Claude Code %s knows no hook event named %s"
+                                              % (HOOK_EVENTS_VERSION, ", ".join(p["_unknown_events"])))
     no_signal = []
     for name in sorted(hook_only):
         hook_events = sorted(hook_only[name])
         pc = plugin_counts.get(name)
-        if not hook_events:
+        if not hook_events and stopped[name]:
+            note = "its hooks do not run: %s; use not measurable" % ", and ".join(dict.fromkeys(stopped[name]))
+        elif not hook_events:
             note = "no skills, commands, agents, MCP servers or hooks found; use not measurable"
         elif pc is None:
             note = "hooks ran an unknown number of times; use not measurable"
@@ -3212,6 +3589,7 @@ def cmd_report(ctx, a):
             "required": p["required"],
             "shadowed_by": p["shadowed_by"],
             "hooks_held_by": p["hooks_held_by"],
+            "hooks_disabled_by": p["hooks_disabled_by"],
             "scope": p["scope"],
             "project_path": p["project_path"],  # the repo a project or local install was made for
             "path": p["path"],
@@ -3257,9 +3635,11 @@ def cmd_report(ctx, a):
         "top_items": us["items"][:25],
         "plugins": rows,
         # by plugin key, so copies of one name do not overwrite each other (copies that share a key add to one
-        # entry); only plugins that are on, and without the copies whose hooks do not run (another copy holds
-        # the name)
-        "hooks": _by_key((p, p["hooks"]) for p in inv["plugins"] if p["enabled"] and not p["hooks_held_by"]),
+        # entry). Hooks: only plugins that are on, without those whose hooks do not run (another copy holds the
+        # name, or disableAllHooks or allowManagedHooksOnly stops them). MCP servers: every plugin that is on, the
+        # copy whose hooks another copy holds included, since both marketplace copies load
+        "hooks": _by_key((p, p["hooks"]) for p in inv["plugins"]
+                         if p["enabled"] and not p["hooks_held_by"] and not p["hooks_disabled_by"]),
         "mcp": _by_key((p, p["mcp_servers"]) for p in inv["plugins"] if p["enabled"]),
         "overlap_clusters": cross[:40],
         "issues": [{"id": i["id"], "issues": i["issues"]} for i in inv["items"] if i["issues"]] + inv["issues"],
@@ -3348,7 +3728,9 @@ def _print_report(ctx, a, inv, us, report, rows, fb):
     print("\n## Plugin state and paths (${CLAUDE_PLUGIN_ROOT} in a plugin's hooks is its path)")
     for r in sorted(rows, key=lambda r: r["key"]):
         req = ", required by your organization" if r["required"] and "required" not in r["enabled_reason"] else ""
-        held = "; its hooks do not run: %s holds the plugin name" % r["hooks_held_by"] if r["hooks_held_by"] else ""
+        stops = ["%s holds the plugin name" % r["hooks_held_by"]] if r["hooks_held_by"] else []
+        stops += [r["hooks_disabled_by"]] if r["hooks_disabled_by"] else []
+        held = "; its hooks do not run: %s" % ", and ".join(stops) if stops else ""
         say("- %s: %s, %s%s%s | %s", r["key"], "on" if r["enabled"] else "off", r["enabled_reason"], req, held, r["path"])
     print("\n## Hooks (run automatically)")
     print(DATA_NOTICE)
@@ -3411,10 +3793,31 @@ def _named(names, plugins, standalone):
 
 def _row_labels(plugins):
     """Table labels by plugin path: the name, or the key when more than one copy holds the name, with the folder
-    added when copies share the key too (two folders under ~/.claude/skills whose manifests give one name)."""
+    added when copies share the key too (two folders under ~/.claude/skills whose manifests give one name). Synced
+    copies from two claude.ai accounts share the folder name as well, so theirs adds the account folder, shortened
+    (_short_account)."""
     names, keys = Counter(p["name"] for p in plugins), Counter(p["key"] for p in plugins)
-    return {p["path"]: (p["key"] if names[p["name"]] > 1 else p["name"])
-            + (" (%s)" % Path(p["path"]).name if keys[p["key"]] > 1 else "") for p in plugins}
+    accounts = defaultdict(list)  # (key, folder) -> the folders that hold copies of that key and folder name
+    for p in plugins:
+        accounts[(p["key"], Path(p["path"]).name)].append(Path(p["path"]).parent.name)
+    out = {}
+    for p in plugins:
+        label, where = (p["key"] if names[p["name"]] > 1 else p["name"]), Path(p["path"])
+        if keys[p["key"]] > 1:
+            parents = accounts[(p["key"], where.name)]
+            folder = where.name if len(parents) < 2 else "%s/%s" % (_short_account(where.parent.name, parents), where.name)
+            label += " (%s)" % folder
+        out[p["path"]] = label
+    return out
+
+
+def _short_account(name, names):
+    """A claude.ai account folder (<org uuid>_<account uuid>, 73 characters) cut to the first 8 characters of each
+    part, or the whole name when that would not tell it apart from the other folders in `names`."""
+    def short(n):
+        return "_".join(x[:8] for x in n.split("_")) if len(n) > 24 else n
+
+    return short(name) if len({short(n) for n in names}) == len(set(names)) else name
 
 
 def _issue_ids(ps, st):
