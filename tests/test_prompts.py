@@ -742,6 +742,13 @@ class StateAndOutputTests(unittest.TestCase):
         redirects = [c for c, a in invocations(read(AGENT)) if "--json" in a and ">" in c]
         self.assertTrue(redirects, "no example of saving --json output to a file")
 
+    def test_python_runs_only_the_cli(self):
+        # A headless audit parsed its snapshots with ad-hoc `python3 -I -c` calls; on Windows python3 is often the
+        # Store stub, and the CLI already narrows what it prints.
+        self.assertIn("Never run python, python3 or py for anything but the CLI (the PowerShell form above), not even "
+                      "to parse JSON: narrow with `--plugin '<name>'` (report, inventory) and read saved files with "
+                      "Read or Grep.", norm(section(read(AGENT), "Your tool")))
+
     def test_paths_listing_matches_the_cli(self):
         claim = re.search(r"`paths` shows[^\n]*", read(AGENT)).group(0)
         self.assertNotIn("snapshots", claim)
