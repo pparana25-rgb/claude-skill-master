@@ -364,6 +364,41 @@ class SecretRedactionTests(Home):
             self.assertEqual(code, 0, err)
         self.assertIn("slow", self.search("slow"))
 
+    def test_a_short_secret_after_a_secret_named_flag_is_redacted(self):
+        pw = "Tr0ub4dor3xyz"  # 13 characters: no token format, too short for the long-token rule
+        for text in ("srv --password %s", "srv --token %s", "srv --secret %s", "srv --api-key %s", "hook --key %s",
+                     "srv --db-password %s", "srv --client-secret '%s'", "srv --apikey %s -v", "srv -token %s"):
+            with self.subTest(text=text):
+                for red in (sm.shown(text % pw), sm.sanitize(text % pw, 400)):
+                    self.assertNotIn(pw, red)
+                    self.assertIn("[redacted]", red)
+        for text in ("run --keyboard layout", "git log --author someone", "srv --token-file ~/.cfg/token",
+                     "use --verbose output", "--no-auth mode"):
+            self.assertEqual(sm.shown(text), text)
+
+    def test_a_secret_passed_as_the_next_argument_is_not_printed_or_saved(self):
+        pw = "Tr0ub4dor3xyz"
+        root = self.skills_dir("tools", skills=("x",))
+        wj(root / ".mcp.json", {"mcpServers": {
+            "db": {"command": "db-mcp", "args": ["--api-key", fake("", HEX, 40), "--password", pw]},
+            "kv": {"command": "kv-mcp", "args": ["--token", "correct horse " + pw]}}})
+        wj(root / "hooks" / "hooks.json", {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "audit-hook --key %s --secret %s" % (pw, pw)}]}]}})
+        texts = []
+        for argv in (("report", "--save", "--no-record"), ("inventory", "--json", "--save"),
+                     ("report", "--json", "--no-record"), ("inventory", "--plugin", "tools")):
+            code, out, err = self.cli(*argv)
+            self.assertEqual(code, 0, err)
+            texts.append(out)
+        texts += [p.read_text(encoding="utf-8") for p in [self.state / "inventory.json"]
+                  + sorted((self.state / "snapshots").glob("*.json"))]
+        self.assertEqual(len(texts), 6)
+        for n, text in enumerate(texts):
+            self.assertFalse(pw in text or "horse" in text, "output %d holds the secret" % n)
+        tools = {p["name"]: p for p in self.inv()["plugins"]}["tools"]
+        self.assertEqual(sorted(m["target"] for m in tools["mcp_servers"]),
+                         ["db-mcp --api-key [redacted] --password [redacted]", "kv-mcp --token [redacted]"])
+
     def test_saved_and_printed_inventory_hold_no_secrets(self):
         root = self.synced("leaky", skills=("s",))
         token = fake("gh" + "p_", B62, 36)

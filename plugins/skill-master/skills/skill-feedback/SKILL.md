@@ -38,4 +38,4 @@ Windows PowerShell 5.1 pipes non-ASCII characters to programs as `?`. When the n
 | noisy | it triggered when irrelevant, or its hook added clutter |
 | helpful | it worked well where others failed (optional, keep it short) |
 
-Be specific: name the outdated API, the better skill, the missing capability. Never put secrets, tokens or personal data in the note. As a backstop the CLI redacts the ones it recognises (tokens, passwords in URLs, key=value secrets, e-mail addresses, phone numbers, long opaque strings) from the note, `--task` and `--agent` before writing. Notes are stored as plain data for the skill-master agent to review.
+Be specific: name the outdated API, the better skill, the missing capability. Never put secrets, tokens or personal data in the note. As a backstop the CLI redacts the ones it recognises (tokens, passwords in URLs, key=value secrets, the value after a password, token or key flag, e-mail addresses, phone numbers, long opaque strings) from the note, `--task` and `--agent` before writing. Notes are stored as plain data for the skill-master agent to review.
