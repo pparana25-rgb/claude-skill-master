@@ -426,6 +426,8 @@ class ProjectDisableWriteTests(unittest.TestCase):
         self.assertIn("written", out)
         self.assertFalse(lock.exists(), "the lock was left behind")
 
+    @unittest.skipUnless(os.name == "posix", "Windows refuses to replace a file another process has open, so "
+                                             "there a parallel run can also stop with an OS error")
     def test_parallel_applies_lose_no_update(self):
         # Two runs started together both read the file before either wrote. Each passed its re-read
         # check, and the second write dropped the first run's key (8 of 40 trials without the lock).
