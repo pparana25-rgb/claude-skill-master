@@ -1052,7 +1052,7 @@ def cmd_feedback(ctx, a):
             "agent": sanitize(a.agent, 80) or "unknown",
             "task": sanitize(a.task, 200),
             "session": os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "",
-            "project": ctx.project_root.name,
+            "project": project_label(ctx.project_root),
             "known_skill": known,
         }
         rec["id"] = hashlib.sha1(json.dumps(rec, sort_keys=True).encode("utf-8")).hexdigest()[:10]
@@ -1143,6 +1143,30 @@ def transcript_files(ctx, since_epoch=None):
 HEALTH_COUNTS = ("files", "unreadable_files", "lines", "bad_lines", "tool_calls", "events", "unrecognised_skill_calls")
 
 
+def _home_keys():
+    try:
+        home = Path.home()
+    except (KeyError, RuntimeError, OSError):
+        return set()
+    keys = {os.path.normcase(os.path.normpath(str(home)))}
+    try:
+        keys.add(os.path.normcase(os.path.normpath(str(home.resolve()))))
+    except (OSError, RuntimeError):
+        pass
+    return keys
+
+
+def project_label(path, home_keys=None):
+    """A project folder's name as the ledgers record it. The home folder is recorded as '~', because
+    its name is usually the account holder's real name."""
+    if not path:
+        return ""
+    keys = _home_keys() if home_keys is None else home_keys
+    if os.path.normcase(os.path.normpath(str(path))) in keys:
+        return "~"
+    return Path(str(path)).name
+
+
 def iter_transcript_events(files, health=None):
     """Yield usage events from transcripts. health (a dict) receives the counts in HEALTH_COUNTS and
     unknown_record_types, which show whether the transcript format still parses."""
@@ -1150,6 +1174,7 @@ def iter_transcript_events(files, health=None):
     for k in HEALTH_COUNTS:
         h.setdefault(k, 0)
     unknown = h.setdefault("unknown_record_types", Counter())
+    home_keys = _home_keys()
     for f in files:
         try:
             fh = open(f, encoding="utf-8", errors="replace")
@@ -1173,11 +1198,11 @@ def iter_transcript_events(files, health=None):
                 rtype = ev.get("type")
                 if not isinstance(rtype, str) or rtype not in KNOWN_RECORD_TYPES:
                     unknown[str(rtype)] += 1
+                # Only what the statistics use: when, which session, which project folder.
                 base = {
                     "ts": ev.get("timestamp"),
                     "session": ev.get("sessionId") or f.stem,
-                    "project": Path(ev.get("cwd")).name if isinstance(ev.get("cwd"), str) else "",
-                    "sidechain": bool(ev.get("isSidechain")),
+                    "project": project_label(ev.get("cwd"), home_keys) if isinstance(ev.get("cwd"), str) else "",
                 }
                 msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                 content = msg.get("content")
@@ -1199,7 +1224,9 @@ def iter_transcript_events(files, health=None):
                             st = inp.get("subagent_type") or "general-purpose"
                             h["events"] += 1
                             yield dict(base, kind="agent", name=str(st), source="model")
-                        elif name.startswith("mcp__"):
+                        elif name.startswith("mcp__plugin_"):
+                            # Plugin MCP tools only: other servers and claude.ai connectors (mail,
+                            # calendar, ...) say nothing about plugins and would log the user's day.
                             h["events"] += 1
                             yield dict(base, kind="mcp", name=name, source="model")
                 elif ev.get("type") == "user" and not (ev.get("isMeta") or ev.get("isCompactSummary")

@@ -449,5 +449,54 @@ class TranscriptParsingTests(unittest.TestCase):
         self.assertEqual(self.h.usage()["parse_health"]["warnings"], [])
 
 
+# --------------------------------------------------------------------------- personal data
+
+class UsagePrivacyTests(unittest.TestCase):
+    """security:6: the ledgers keep only what the statistics use."""
+
+    def setUp(self):
+        self.h = Home()
+        self.h.plugin("alpha", skills=("tdd",), mcp=("docs",))
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def test_only_plugin_mcp_calls_are_recorded_and_no_unused_fields(self):
+        self.h.transcript([
+            tool_use("mcp__claude_ai_Gmail__send_message", {"to": "x"}, ago(1)),
+            tool_use("mcp__claude_ai_Google_Calendar__create_event", {}, ago(1, minutes=1)),
+            tool_use("mcp__skilldb-catalog__skilldb_search", {}, ago(1, minutes=2)),
+            tool_use("mcp__plugin_alpha_docs__search", {"q": "x"}, ago(1, minutes=3)),
+            tool_use("Skill", {"skill": "alpha:tdd"}, ago(1, minutes=4), isSidechain=True),
+        ])
+        st = self.h.usage()
+        recs = sm.read_jsonl(self.h.ledger)
+        self.assertEqual(sorted(r["name"] for r in recs if r.get("kind") in ("skill", "agent", "mcp")),
+                         ["alpha:tdd", "mcp__plugin_alpha_docs__search"])
+        raw = self.h.ledger.read_text(encoding="utf-8")
+        for private in ("Gmail", "Calendar", "skilldb"):
+            self.assertNotIn(private, raw)
+        for r in recs:
+            self.assertNotIn("sidechain", r, "a field nothing reads is not stored")
+        self.assertEqual(st["plugins"]["alpha"]["mcp_calls"], 1)
+        self.assertEqual(st["parse_health"]["tool_calls"], 5, "other MCP calls still count for parse health")
+
+    def test_home_folder_is_recorded_as_tilde_in_both_ledgers(self):
+        fake_home = self.h.base / "Jane Doe"
+        (fake_home / "repo").mkdir(parents=True)
+        with mock.patch.object(sm.Path, "home", return_value=fake_home):
+            self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(1), cwd=str(fake_home)),
+                               tool_use("Skill", {"skill": "alpha:tdd"}, ago(1, minutes=1), cwd=str(fake_home / "repo"))])
+            self.h.usage()
+            self.h.project = fake_home  # feedback given from a session started in the home folder
+            code, out, err = self.h.run("feedback", "add", "--skill", "alpha:tdd", "--verdict", "helpful")
+            self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(r["project"] for r in sm.read_jsonl(self.h.ledger) if r.get("kind") == "skill"),
+                         ["repo", "~"])
+        self.assertEqual(sm.read_jsonl(self.h.feedback)[0]["project"], "~")
+        for f in (self.h.ledger, self.h.feedback):
+            self.assertNotIn("Jane Doe", f.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
