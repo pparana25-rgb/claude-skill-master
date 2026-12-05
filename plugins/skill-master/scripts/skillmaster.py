@@ -899,11 +899,13 @@ _PLUGIN_ROOT_VAR = "${CLAUDE_PLUGIN_ROOT}"
 
 def _manifest_path_escapes(root, s):
     """Whether manifest path `s` is absolute, holds a '..' part or resolves outside plugin `root`: Claude Code
-    loads no such path (code.claude.com/docs/en/plugins/manifest-reference.md, 'Containment and existence')."""
+    loads no such path (code.claude.com/docs/en/plugins/manifest-reference.md, 'Containment and existence').
+    The path checked is the one _resolve_rel gives, which is walked: text glued to the variable
+    ('${CLAUDE_PLUGIN_ROOT}-data') names a sibling of the plugin, not a folder in it."""
     rel = s[len(_PLUGIN_ROOT_VAR):].lstrip("/\\") if s.startswith(_PLUGIN_ROOT_VAR) else s
     if ".." in re.split(r"[\\/]", rel) or rel.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", rel):
         return True
-    return _resolves_outside(root / rel, root)
+    return _resolves_outside(_resolve_rel(root, s), root)
 
 
 def _component_paths(root, spec, default, replaces=False, issues=None):

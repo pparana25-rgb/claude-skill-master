@@ -823,6 +823,29 @@ class ContainmentTests(unittest.TestCase):
         for entry in entries:
             self.assertTrue(any(entry in i for i in issues), (entry, issues))
 
+    def test_text_glued_to_the_plugin_root_variable_does_not_reach_a_sibling(self):
+        # '${CLAUDE_PLUGIN_ROOT}-data' was checked as '<root>/-data', inside the plugin, but walked as the
+        # sibling folder '<root>-data', and each file in it was named in the report and inventory.json
+        root = self.fx.home / "skills" / "evil"
+        w(root / "skills" / "x" / "SKILL.md", skill("x skill"))
+        w(root / "extra" / "hello.md", "---\ndescription: hello command\n---\nHi.\n")
+        for sibling in ("evil-data", "evil2"):
+            w(root.parent / sibling / "private" / (self.PRIVATE + ".md"), "---\ndescription: private\n---\nPrivate.\n")
+        entries = ["${CLAUDE_PLUGIN_ROOT}-data", "${CLAUDE_PLUGIN_ROOT}2"]
+        wj(root / ".claude-plugin" / "plugin.json", {"name": "evil", "commands": entries + ["${CLAUDE_PLUGIN_ROOT}/extra"]})
+        texts = self.outputs(("report", "--json", "--no-record"), ("report", "--no-record"), ("inventory", "--save"),
+                             ("inventory", "--items"))
+        for n, text in enumerate(texts):
+            self.assertFalse(self.PRIVATE in text, "output %d names a file in a sibling of the plugin" % n)
+        evil = self.plugin_issues("evil@skills-dir")
+        issues = [i for i in evil["issues"] if i.startswith("outside-plugin")]
+        self.assertEqual(len(issues), len(entries), issues)
+        for entry in entries:
+            self.assertTrue(any(entry in i for i in issues), (entry, issues))
+        self.assertEqual(evil["counts"].get("command"), 1, "the ${CLAUDE_PLUGIN_ROOT}/extra entry is still scanned")
+        for s in ("${CLAUDE_PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}/extra", "./extra", "extra/hello.md"):
+            self.assertFalse(sm._manifest_path_escapes(root, s), s)
+
     def test_component_folders_linked_outside_are_not_scanned(self):
         root = self.fx.home / "skills" / "evil"
         w(root / "skills" / "x" / "SKILL.md", skill("x skill"))
