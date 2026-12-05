@@ -407,6 +407,44 @@ class ProjectDisableWriteTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.fx.run("project-disable", "gamma@synced", "--apply")
         self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), concurrent)
+        self.assertFalse(self.settings.with_name("settings.json.lock").exists(), "the lock was left behind")
+
+    def test_another_runs_lock_blocks_the_write(self):
+        lock = self.settings.with_name("settings.json.lock")
+        lock.mkdir()
+        before = self.settings.read_bytes()
+        err = io.StringIO()
+        with mock.patch.object(sm, "_LOCK_WAIT", 0.2), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                self.fx.run("project-disable", "gamma@synced", "--apply")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("locked by another run", err.getvalue())
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertTrue(lock.is_dir(), "another run's lock was removed")
+        lock.rmdir()
+        code, out = self.fx.run("project-disable", "gamma@synced", "--apply")
+        self.assertIn("written", out)
+        self.assertFalse(lock.exists(), "the lock was left behind")
+
+    def test_parallel_applies_lose_no_update(self):
+        # Two runs started together both read the file before either wrote. Each passed its re-read
+        # check, and the second write dropped the first run's key (8 of 40 trials without the lock).
+        env = isolated_env(Path(self.fx.tmp.name))
+        for trial in range(12):
+            self.settings.write_text('{\n  "enabledPlugins": {}\n}\n', encoding="utf-8")
+            procs = [(key, subprocess.Popen(
+                [sys.executable, str(SCRIPT), "--claude-home", str(self.fx.home), "--state-dir", str(self.fx.state),
+                 "--project", str(self.fx.project), "project-disable", key, "--apply"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)) for key in ("a@x", "b@x")]
+            runs = [(key, p.communicate(timeout=120)[1].decode("utf-8", "replace"), p.returncode) for key, p in procs]
+            kept = json.loads(self.settings.read_text(encoding="utf-8")).get("enabledPlugins", {})
+            for key, err, code in runs:
+                if code == 0:
+                    self.assertIn(key, kept, "trial %d: a run reported success but its key is gone" % trial)
+                else:  # the later run may stop instead, but only safely
+                    self.assertEqual((code, "changed while this ran" in err), (2, True), err)
+            self.assertTrue(any(code == 0 for _, _, code in runs), runs)
+            self.assertFalse(self.settings.with_name("settings.json.lock").exists())
 
 
 class _OsNamed(object):
