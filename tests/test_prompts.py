@@ -690,6 +690,21 @@ class AuditTests(unittest.TestCase):
                        "team's committed `.claude/settings.json`", "`claude plugin disable '<key>' --scope local`"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, line)
+        # --scope takes only user, project or local: 'managed' (an admin install) and an empty scope (a plugin loaded
+        # in place from a marketplace added from a local folder, with no install record) make the uninstall exit 1.
+        lever = re.search(r"(?m)^ *1\. \*\*Remove everywhere\*\*.*$", read(AGENT)).group(0)
+        for text in (line, lever):
+            with self.subTest(text=text[:40]):
+                self.assertIn("`scope` when it is `user`, `project` or `local`", text)
+        self.assertRegex(line, r"`managed`[^.]*organization installed[^.]*only an admin can remove it[^.]*no command"
+                               r"[^.]*out of REMOVE and PROJECT-OFF")
+        self.assertRegex(line, r"[Nn]o `scope`[^.]*loads in place from a marketplace added from a local folder")
+        for needle in ("`claude plugin disable '<key>' --scope user` when its `enabled_reason` names user settings",
+                       "`claude plugin disable '<key>' --scope local`, run in the repo, when it names project or local "
+                       "settings", "`claude plugin marketplace remove '<marketplace>'`"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, line)
+        self.assertIn("`marketplace`", line)
         for path in PROMPTS + [README]:
             for span in re.findall(r"`claude plugin (?:uninstall|disable) [^`]*`", read(path)):
                 with self.subTest(file=path.name, command=span):
