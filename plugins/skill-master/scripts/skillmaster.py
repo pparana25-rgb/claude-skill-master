@@ -1140,7 +1140,9 @@ def transcript_files(ctx, since_epoch=None):
     return sorted(out)
 
 
-HEALTH_COUNTS = ("files", "unreadable_files", "lines", "bad_lines", "tool_calls", "events", "unrecognised_skill_calls")
+HEALTH_COUNTS = ("files", "unreadable_files", "lines", "bad_lines", "tool_calls", "events", "unrecognised_skill_calls",
+                 "session_days")
+_TS_DAY_RE = re.compile(r'"timestamp"\s*:\s*"(\d{4}-\d{2}-\d{2})T')
 
 
 def _home_keys():
@@ -1168,8 +1170,11 @@ def project_label(path, home_keys=None):
 
 
 def iter_transcript_events(files, health=None):
-    """Yield usage events from transcripts. health (a dict) receives the counts in HEALTH_COUNTS and
-    unknown_record_types, which show whether the transcript format still parses."""
+    """Yield usage events from transcripts, then one coverage marker (kind "session") per session and
+    UTC day it was active, whatever tools it used. The markers give the history span and the session
+    count; their day-start timestamp makes a session's main and subagent files yield the same one.
+    health (a dict) receives the counts in HEALTH_COUNTS and unknown_record_types, which show
+    whether the transcript format still parses."""
     h = {} if health is None else health
     for k in HEALTH_COUNTS:
         h.setdefault(k, 0)
@@ -1182,11 +1187,15 @@ def iter_transcript_events(files, health=None):
             h["unreadable_files"] += 1
             continue
         h["files"] += 1
+        days, seen_days = {}, set()  # (session, day) -> project folder
         with fh:
             for line in fh:
                 h["lines"] += 1
-                if '"tool_use"' not in line and "command-name" not in line:
-                    continue
+                relevant = '"tool_use"' in line or "command-name" in line
+                if not relevant:  # parse it only if it may start a new day
+                    found = _TS_DAY_RE.findall(line)
+                    if not found or set(found) <= seen_days:
+                        continue
                 try:
                     ev = json.loads(line)
                 except ValueError:
@@ -1196,7 +1205,7 @@ def iter_transcript_events(files, health=None):
                     h["bad_lines"] += 1
                     continue
                 rtype = ev.get("type")
-                if not isinstance(rtype, str) or rtype not in KNOWN_RECORD_TYPES:
+                if relevant and (not isinstance(rtype, str) or rtype not in KNOWN_RECORD_TYPES):
                     unknown[str(rtype)] += 1
                 # Only what the statistics use: when, which session, which project folder.
                 base = {
@@ -1204,6 +1213,15 @@ def iter_transcript_events(files, health=None):
                     "session": ev.get("sessionId") or f.stem,
                     "project": project_label(ev.get("cwd"), home_keys) if isinstance(ev.get("cwd"), str) else "",
                 }
+                when = parse_ts(base["ts"])
+                if when is not None:
+                    day = iso(when)[:10]
+                    seen_days.add(day)
+                    key = (str(base["session"]), day)
+                    if key not in days or (not days[key] and base["project"]):
+                        days[key] = base["project"]
+                if not relevant:
+                    continue
                 msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                 content = msg.get("content")
                 if ev.get("type") == "assistant" and isinstance(content, list):
@@ -1246,6 +1264,10 @@ def iter_transcript_events(files, health=None):
                                 seen.add(m.group(1))
                                 h["events"] += 1
                                 yield dict(base, kind="skill", name=m.group(1), source="user")
+        for (session, day), project in sorted(days.items()):
+            h["session_days"] += 1
+            yield {"ts": day + "T00:00:00Z", "session": session, "project": project,
+                   "kind": "session", "name": "", "source": ""}
 
 
 def parse_health(h):
@@ -1309,11 +1331,14 @@ def collect_usage(ctx, days, record=True, info=None):
     Before appending, the ledger is read again under the ledger lock and the events are deduplicated
     against it, so two runs at once cannot both append the same events. If the lock cannot be had,
     this run reports without recording. info (a dict) receives "recorded", "skipped_lines" and
-    "parse_health"."""
+    "parse_health".
+
+    Every transcript present is mined, not only the last `days`: Claude Code deletes transcripts
+    after cleanupPeriodDays (30 by default), so a short-window run must not leave older events
+    unrecorded. `days` limits only what usage_stats reports."""
     info = {} if info is None else info
-    since = (now_utc() - dt.timedelta(days=days + 1)).timestamp()
     health = {}
-    fresh = list(iter_transcript_events(transcript_files(ctx, since), health))
+    fresh = list(iter_transcript_events(transcript_files(ctx), health))
     info["parse_health"] = parse_health(health)
     stats = {}
     ledger = _dedupe_events(read_jsonl(ctx.usage_file, stats))
@@ -1347,7 +1372,7 @@ def usage_stats(events, inv, days):
     plugin_names = [p["name"] for p in plugins]
     per_item, per_plugin = {}, {}
     unresolved, builtin = Counter(), Counter()
-    sessions_all, span = set(), [None, None]
+    sessions_all, span, projects = set(), [None, None], {}
 
     def bump(rec, e, t):
         rec["uses"] += 1
@@ -1368,10 +1393,18 @@ def usage_stats(events, inv, days):
             continue
         span[0] = t if span[0] is None or t < span[0] else span[0]
         span[1] = t if span[1] is None or t > span[1] else span[1]
-        if t < cutoff:
+        kind, name = e.get("kind"), str(e.get("name", ""))
+        # a coverage marker stands for a whole UTC day: in the window if any part of the day is
+        end = t + dt.timedelta(days=1) if kind == "session" else t
+        if end < cutoff:
             continue
         sessions_all.add(e.get("session"))
-        kind, name = e.get("kind"), str(e.get("name", ""))
+        if e.get("project"):
+            pr = projects.setdefault(e["project"], {"sessions": set(), "first": t, "last": t})
+            pr["sessions"].add(e.get("session"))
+            pr["first"], pr["last"] = min(pr["first"], t), max(pr["last"], t)
+        if kind == "session":
+            continue
         if kind == "mcp":
             p = mcp_plugin(name, plugin_names)
             if p:
@@ -1414,6 +1447,10 @@ def usage_stats(events, inv, days):
         "window_sessions": len(sessions_all),
         "evidence_from": iso(span[0]) if span[0] else None,
         "evidence_to": iso(span[1]) if span[1] else None,
+        "history_days": (span[1] - span[0]).days if span[0] else None,
+        # project folder -> sessions in the window, busiest first (workload evidence)
+        "projects": {k: {"sessions": len(v["sessions"]), "first": iso(v["first"])[:10], "last": iso(v["last"])[:10]}
+                     for k, v in sorted(projects.items(), key=lambda kv: (-len(kv[1]["sessions"]), kv[0]))},
         "items": sorted((finish(r) for r in per_item.values()), key=lambda r: (-r["uses"], r["id"])),
         "plugins": {k: finish(v) for k, v in sorted(per_plugin.items())},
         "unused_enabled_plugins": sorted(p for p in enabled if p not in per_plugin),
@@ -1433,16 +1470,21 @@ def cmd_usage(ctx, a):
     if a.json:
         print(json.dumps(st, indent=2, ensure_ascii=False))
         return 0
-    print("Usage, last %d days: %d sessions. Evidence spans %s .. %s. Ledger: %d events (+%d now) at %s" % (
+    print("Usage, last %d days: %d sessions. Evidence spans %s .. %s. Ledger: %d records (+%d now) at %s" % (
         a.days, st["window_sessions"], (st["evidence_from"] or "-")[:10], (st["evidence_to"] or "-")[:10],
         len(events), added, ctx.usage_file))
     print_parse_health(st["parse_health"])
     if info["skipped_lines"]:
         print("NOTE: %d unreadable ledger line(s) skipped (cut-off write or hand edit)." % info["skipped_lines"])
-    if st["evidence_from"]:
-        span_days = (parse_ts(st["evidence_to"]) - parse_ts(st["evidence_from"])).days
-        if span_days < min(a.days, 14):
-            print("NOTE: only %d day(s) of history - 'unused' is weak evidence. Local machines keep ~30 days of transcripts." % span_days)
+    if st["history_days"] is None:
+        print("NOTE: no transcript history found - nothing can be called unused yet.")
+    elif st["history_days"] < min(a.days, 14):
+        print("NOTE: only %d day(s) of history - 'unused' is weak evidence. Local machines keep ~30 days of transcripts."
+              % st["history_days"])
+    if st["projects"]:
+        print("\nProjects in window (sessions, first .. last):")
+        for k, v in st["projects"].items():
+            print("  %4d  %-40s %s .. %s" % (v["sessions"], k, v["first"], v["last"]))
     print("\nTop skills/agents/commands:")
     for r in st["items"][: a.top]:
         print("  %4d  %-50s user %d / model %d, %d sessions, last %s" % (
@@ -1610,8 +1652,8 @@ def cmd_report(ctx, a):
         "generated": inv["generated"],
         "state_dir": str(ctx.state_dir),
         "totals": totals,
-        "usage": {k: us[k] for k in ("window_days", "window_sessions", "evidence_from", "evidence_to",
-                                     "unused_enabled_plugins", "unresolved", "ledger", "parse_health")},
+        "usage": {k: us[k] for k in ("window_days", "window_sessions", "evidence_from", "evidence_to", "history_days",
+                                     "projects", "unused_enabled_plugins", "unresolved", "ledger", "parse_health")},
         "top_items": us["items"][:25],
         "plugins": rows,
         "hooks": {p["name"]: p["hooks"] for p in inv["plugins"] if p["hooks"]},
@@ -1631,8 +1673,9 @@ def cmd_report(ctx, a):
     print("# Skill set report - %s" % inv["generated"])
     print("%d plugins (%d enabled) | %d skills, %d commands, %d agents | ~%s listing tokens if every description were shown" % (
         t["plugins"], t["enabled_plugins"], t["skills"], t["commands"], t["agents"], format(t["listing_tokens_enabled"], ",")))
-    print("Usage evidence: %d-day window, %d sessions, history %s .. %s | state: %s" % (
-        a.days, us["window_sessions"], (us["evidence_from"] or "-")[:10], (us["evidence_to"] or "-")[:10], ctx.state_dir))
+    print("Usage evidence: %d-day window, %d sessions, history %s .. %s (%s days) | state: %s" % (
+        a.days, us["window_sessions"], (us["evidence_from"] or "-")[:10], (us["evidence_to"] or "-")[:10],
+        "-" if us["history_days"] is None else us["history_days"], ctx.state_dir))
     for w in us["parse_health"]["warnings"]:
         print("WARNING: " + w)
     print()

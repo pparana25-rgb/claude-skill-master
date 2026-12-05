@@ -301,7 +301,7 @@ class UsageTests(unittest.TestCase):
         self.assertIn("skill:workflow-authoring", st["builtin"])
         self.assertEqual(st["unresolved"], {"skill:nope:missing": 1})
         self.assertNotIn("beta", st["unused_enabled_plugins"], "disabled plugins are not 'unused enabled'")
-        self.assertEqual(st["ledger"]["added_now"], 11)
+        self.assertEqual(st["ledger"]["added_now"], 15, "11 events + 4 session-day coverage markers")
         code, out = self.fx.run("usage", "--json", "--days", "30")
         self.assertEqual(json.loads(out)["ledger"]["added_now"], 0, "ledger dedupes")
         self.assertEqual(json.loads(out)["items"][0]["uses"], 1)

@@ -498,5 +498,80 @@ class UsagePrivacyTests(unittest.TestCase):
             self.assertNotIn("Jane Doe", f.read_text(encoding="utf-8"))
 
 
+# --------------------------------------------------------------------------- history coverage
+
+class HistoryTests(unittest.TestCase):
+    """correctness:7 (history span and session count), correctness:12 (recording window) and the
+    per-project summary the agent uses to infer the workload."""
+
+    def setUp(self):
+        self.h = Home()
+        self.h.plugin("alpha", skills=("tdd",))
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def session(self, sid, days_ago, cwd="/x/project", tool="Bash", inp=None):
+        folder = cwd.replace("/", "-").replace("\\", "-").replace(":", "-")
+        return self.h.transcript([tool_use(tool, inp or {"command": "ls"}, ago(days_ago), session=sid, cwd=cwd)],
+                                 rel="%s/%s.jsonl" % (folder, sid), mtime_days_ago=days_ago)
+
+    def test_sessions_without_skill_calls_count_for_span_and_sessions(self):
+        for n in range(1, 26):  # a user who works daily but rarely invokes a skill
+            self.session("bash-%02d" % n, n)
+        self.session("skill", 1, tool="Skill", inp={"skill": "alpha:tdd"})
+        st = self.h.usage()
+        self.assertEqual(st["window_sessions"], 26)
+        self.assertEqual(st["evidence_from"][:10], ago(25)[:10])
+        self.assertGreaterEqual(st["history_days"], 24)
+        self.assertEqual(st["unresolved"], {}, "coverage markers are not usage")
+        self.assertEqual([i["id"] for i in st["items"]], ["alpha:tdd"])
+        code, out, err = self.h.run("usage")
+        self.assertIn("26 sessions", out)
+        self.assertNotIn("NOTE: only", out)
+        code, out, err = self.h.run("report", "--no-record")
+        self.assertIn("26 sessions", out)
+
+    def test_no_history_is_said_out_loud(self):
+        code, out, err = self.h.run("usage")
+        self.assertIn("NOTE: no transcript history found", out)
+        self.assertIsNone(self.h.usage()["history_days"])
+
+    def test_one_coverage_marker_per_session_and_day(self):
+        self.h.transcript([tool_use("Bash", {"command": "ls"}, ago(2)), tool_use("Bash", {"command": "ls"}, ago(1)),
+                           user_text("hi", ago(1, minutes=-1))])
+        self.h.transcript([tool_use("Read", {"file_path": "a"}, ago(1, minutes=-2), isSidechain=True)],
+                          rel="-x-project/s1/subagents/agent-a1.jsonl")
+        first = self.h.usage()
+        markers = [r for r in sm.read_jsonl(self.h.ledger) if r.get("kind") == "session"]
+        self.assertEqual(sorted(r["ts"][:10] for r in markers), sorted([ago(2)[:10], ago(1)[:10]]))
+        self.assertEqual(first["window_sessions"], 1)
+        self.assertEqual(self.h.usage()["ledger"]["added_now"], 0, "markers are stable across runs")
+
+    def test_per_project_summary(self):
+        self.session("a1", 3, cwd="/x/alpha-repo")
+        self.session("a2", 1, cwd="/x/alpha-repo")
+        self.session("b1", 2, cwd="/x/beta-repo")
+        self.session("old", 60, cwd="/x/gamma-repo")  # outside the window
+        st = self.h.usage()
+        self.assertEqual(st["projects"], {
+            "alpha-repo": {"sessions": 2, "first": ago(3)[:10], "last": ago(1)[:10]},
+            "beta-repo": {"sessions": 1, "first": ago(2)[:10], "last": ago(2)[:10]},
+        })
+        self.assertEqual(list(st["projects"]), ["alpha-repo", "beta-repo"], "busiest project first")
+        code, out, err = self.h.run("usage")
+        self.assertIn("alpha-repo", out)
+        code, out, err = self.h.run("report", "--json", "--no-record")
+        self.assertEqual(json.loads(out)["usage"]["projects"], st["projects"])
+
+    def test_a_short_window_run_still_records_older_transcripts(self):
+        path = self.h.transcript([tool_use("Skill", {"skill": "alpha:tdd"}, ago(10))], mtime_days_ago=10)
+        st = self.h.usage("--days", "7")
+        self.assertGreater(st["ledger"]["added_now"], 0)
+        self.assertEqual(st["items"], [], "--days still limits what is reported")
+        path.unlink()  # Claude Code's cleanup
+        self.assertEqual([i["id"] for i in self.h.usage("--no-record")["items"]], ["alpha:tdd"])
+
+
 if __name__ == "__main__":
     unittest.main()
