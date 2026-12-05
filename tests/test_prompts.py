@@ -680,6 +680,9 @@ class AuditTests(unittest.TestCase):
     def test_org_required_plugins_stay(self):
         audit = norm(section(read(AGENT), "audit"))
         self.assertRegex(audit, r"(?i)organi[sz]ation requires[^.]*never[^.]*REMOVE")
+        # a `true` in managed settings marks a row required whatever its install scope; such a row gets no command
+        line = re.search(r"(?m)^ *- Terminal: .*$", section(read(AGENT), "audit")).group(0)
+        self.assertRegex(line, r"A `required` row gets no command[^.]*organization keeps it on")
 
 
     def test_uninstall_names_the_scope_it_was_installed_at(self):

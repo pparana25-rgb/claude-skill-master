@@ -367,6 +367,31 @@ class RequiredPluginTests(Home):
         self.assertTrue(p["required"])
         self.assertTrue(p["enabled"])
 
+    def test_a_true_in_managed_settings_makes_the_plugin_required(self):
+        # plugins/loading.md, the scope table: managed `true` force-enables and no other source overrides it, so
+        # the user can neither uninstall it into silence (the managed install or enable stays) nor turn it off
+        self.marketplace("corp@mkt", [{"scope": "user"}, {"scope": "managed"}])
+        self.marketplace("mine@mkt")
+        self.synced("orgsync")
+        self.skills_dir("local-kit")
+        self.settings("user", {"enabledPlugins": {"corp@mkt": False, "mine@mkt": True, "local-kit@skills-dir": False}})
+        self.settings("managed", {"enabledPlugins": {"corp@mkt": True, "orgsync@synced": True,
+                                                     "local-kit@skills-dir": True, "blocked@mkt": False}})
+        self.marketplace("blocked@mkt")
+        ps = self.plugins()
+        for key in ("corp@mkt", "orgsync@synced", "local-kit@skills-dir"):
+            with self.subTest(key=key):
+                self.assertTrue(ps[key]["enabled"], ps[key]["enabled_reason"])
+                self.assertTrue(ps[key]["required"], ps[key]["enabled_reason"])
+                self.assertIn("managed settings", ps[key]["enabled_reason"])
+        self.assertEqual(ps["corp@mkt"]["scope"], "user", "the row keeps the record that covers this project")
+        self.assertEqual((ps["mine@mkt"]["enabled"], ps["mine@mkt"]["required"]), (True, False))
+        self.assertEqual((ps["blocked@mkt"]["enabled"], ps["blocked@mkt"]["required"]), (False, False))
+        self.assertTrue(all(i["required"] for i in self.inv()["items"] if i["plugin"] == "corp"))
+        code, out, err = self.cli("report", "--json", "--no-record")
+        self.assertEqual(code, 0, err)
+        self.assertTrue({r["key"]: r for r in json.loads(out)["plugins"]}["corp@mkt"]["required"])
+
     def test_required_shows_in_inventory_and_report_json(self):
         self.synced("req", meta={"installation_preference": "required"})
         code, out, err = self.cli("inventory", "--json")

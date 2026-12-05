@@ -1406,11 +1406,19 @@ def _set_state(p, enabled, reason, required=False):
         it["enabled"], it["required"] = p["enabled"], p["required"]
 
 
+def _forced_on(v):
+    """Whether the deciding enabledPlugins value is a true from managed settings: it force-enables the plugin
+    and no other source overrides it (code.claude.com/docs/en/plugins/loading.md, the scope table), so the
+    user cannot turn it off or uninstall it away. Reported as `required`, like an org-required synced plugin."""
+    return v == (True, "managed")
+
+
 def _settings_state(settings, p, default, default_reason):
+    """(enabled, reason, required) of a synced or skills-dir plugin from the merged enabledPlugins."""
     v = settings.enabled.get(p["key"])
     if v is not None:
-        return v[0], "enabledPlugins %s in %s settings" % ("true" if v[0] else "false", v[1])
-    return default, default_reason
+        return v[0], "enabledPlugins %s in %s settings" % ("true" if v[0] else "false", v[1]), _forced_on(v)
+    return default, default_reason, False
 
 
 def _manifest_default(p):
@@ -1488,18 +1496,19 @@ def _marketplace_state(settings, key, covered, in_place, installed_for):
     """A marketplace plugin loads when the merged enabledPlugins value is true and it is installed for this
     project. With no entry it stays off (code.claude.com/docs/en/settings-reference.md#enabledplugins). A
     true from the user's own settings, local settings or managed settings makes Claude Code fetch it; a
-    true only in the project's .claude/settings.json does not (plugins/loading.md#enabled-in-project-settings-but-not-installed)."""
+    true only in the project's .claude/settings.json does not (plugins/loading.md#enabled-in-project-settings-but-not-installed).
+    Returns (enabled, reason, required); see _forced_on()."""
     v = settings.enabled.get(key)
     if v is None or not v[0]:
         reason = ("enabledPlugins false in %s settings" % v[1]) if v else \
             "no enabledPlugins entry; a marketplace plugin stays off until a settings file sets it true"
         if not covered and not in_place and installed_for:
             reason += "; installed only for %s" % installed_for
-        return False, reason
+        return False, reason, False
     if covered or in_place or (settings.true_in.get(key, set()) - {"project"}):
-        return True, "enabledPlugins true in %s settings" % v[1]
+        return True, "enabledPlugins true in %s settings" % v[1], _forced_on(v)
     return False, ("on in the project's settings but not installed for this project (installed for %s); "
-                   "`claude plugin install %s --scope project` would load it" % (installed_for or "another project", key))
+                   "`claude plugin install %s --scope project` would load it" % (installed_for or "another project", key)), False
 
 
 def discover_plugins(ctx, settings):
