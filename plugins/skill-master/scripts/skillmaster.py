@@ -830,13 +830,38 @@ def _resolve_rel(root, p):
     return q if q.is_absolute() else root / q
 
 
-def _component_paths(root, spec, default, replaces=False):
+_PLUGIN_ROOT_VAR = "${CLAUDE_PLUGIN_ROOT}"
+
+
+def _manifest_path_escapes(root, s):
+    """Whether manifest path `s` is absolute, holds a '..' part or resolves outside plugin `root`: Claude Code
+    loads no such path (code.claude.com/docs/en/plugins/manifest-reference.md, 'Containment and existence')."""
+    rel = s[len(_PLUGIN_ROOT_VAR):].lstrip("/\\") if s.startswith(_PLUGIN_ROOT_VAR) else s
+    if ".." in re.split(r"[\\/]", rel) or rel.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", rel):
+        return True
+    return _resolves_outside(root / rel, root)
+
+
+def _component_paths(root, spec, default, replaces=False, issues=None):
     """The paths to scan for one component kind. A plugin.json `skills` key adds to the default folder;
     `commands` and `agents` replace it (code.claude.com/docs/en/plugins/manifest-reference.md, 'How each
-    key combines with its default location')."""
+    key combines with its default location'). Nothing outside the plugin is scanned: a listed path that is
+    absolute, holds '..' or leads outside the plugin, and a default folder that links outside it, are left
+    out with one issue each before anything under them is listed."""
+    issues = [] if issues is None else issues
     base = [] if (replaces and spec is not None) else [root / default]
+    base = [p for p in base if not _outside(p, root, issues, "plugin")]
+    listed = []
+    for s in as_list(spec):
+        if not isinstance(s, str):
+            continue
+        if _manifest_path_escapes(root, s):
+            issues.append("outside-plugin: plugin.json %s path %s leads outside the plugin; not scanned"
+                          % (default, one_line(s, 200)))
+        else:
+            listed.append(_resolve_rel(root, s))
     seen, out = set(), []
-    for p in base + [_resolve_rel(root, s) for s in as_list(spec) if isinstance(s, str)]:
+    for p in base + listed:
         try:
             key = str(p.resolve())
         except OSError:
@@ -1075,14 +1100,23 @@ def _rel(path, root):
         return str(path)
 
 
-def _outside(path, root, issues, label):
-    """True (and an issue noted) when `path` resolves outside directory `root`, e.g. through a
-    symlink to the user's credentials: such a file is skipped, so none of its text is shown or saved."""
+def _resolves_outside(path, root):
+    """Whether `path` resolves outside directory `root` (False when either cannot be resolved)."""
     try:
         real, base = Path(path).resolve(), Path(root).resolve()
     except (OSError, RuntimeError):  # RuntimeError: a symlink loop before Python 3.13; it reads as empty
         return False
-    if real == base or base in real.parents:
+    return not (real == base or base in real.parents)
+
+
+def _outside(path, root, issues, label):
+    """True (and an issue noted) when `path` resolves outside directory `root`, e.g. through a
+    symlink to the user's credentials: such a file is skipped, so none of its text is shown or saved."""
+    if not _resolves_outside(path, root):
+        return False
+    try:
+        real = Path(path).resolve()
+    except (OSError, RuntimeError):
         return False
     issues.append("outside-%s: %s resolves to %s, outside the %s; skipped" % (label, _rel(path, root), real, label))
     return True
@@ -1172,12 +1206,13 @@ def _plugin_mcp(root, pj, issues=None):
 
 def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
     """One plugin's metadata and items. Whether it is enabled is set afterwards, with _set_state."""
-    pj = load_json(root / ".claude-plugin" / "plugin.json")
+    items, seen, issues = [], set(), []
+    manifest = root / ".claude-plugin" / "plugin.json"
+    pj = None if _outside(manifest, root, issues, "plugin") else load_json(manifest)  # e.g. a link to ~/.claude.json
     pj = pj if isinstance(pj, dict) else {}
     name = str(pj.get("name") or root.name)
     key = extra.get("key") or (name + "@" + origin)
     enabled = True
-    items, seen, issues = [], set(), []
 
     def add(f, kind, base):
         if _outside(f, root, issues, "plugin"):
@@ -1198,11 +1233,11 @@ def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
         items.append(make_item(f, kind, ns=name, plugin=name, origin=origin, enabled=enabled, sub=sub, plugin_root=root,
                                desc_cap=desc_cap))
 
-    for p in _component_paths(root, pj.get("skills"), "skills"):
+    for p in _component_paths(root, pj.get("skills"), "skills", issues=issues):
         for f in _skill_files(p):
             add(f, "skill", p)
     cmds = pj.get("commands")
-    for p in _component_paths(root, cmds, "commands", replaces=True):  # a map lists no paths to scan
+    for p in _component_paths(root, cmds, "commands", replaces=True, issues=issues):  # a map lists no paths to scan
         for f in _md_files(p):
             add(f, "command", p)
     for cname, spec in sorted(cmds.items()) if isinstance(cmds, dict) else ():
@@ -1223,7 +1258,7 @@ def load_plugin(root, origin, extra, desc_cap=LISTING_DESC_CAP):
     # a listed agent must be an .md file (directories are not accepted) and loads without subfolder names
     # (code.claude.com/docs/en/plugins/components.md#organize-agents-in-subfolders)
     agents = pj.get("agents")
-    for p in _component_paths(root, agents, "agents", replaces=True):
+    for p in _component_paths(root, agents, "agents", replaces=True, issues=issues):
         if agents is None or (p.suffix == ".md" and p.is_file()):
             for f in _md_files(p):
                 add(f, "agent", p)
@@ -1498,19 +1533,20 @@ def standalone_items(ctx, issues=None, sync_skills=True, desc_cap=LISTING_DESC_C
         def foreign(f):  # a cloned repo's file that links outside the repo (the user's own may link anywhere)
             return origin == "project" and _outside(f, ctx.project_root, issues, "project")
 
+        # a folder that links outside the repo is skipped whole, so nothing in it is listed or named
         sk = base / "skills"
-        if sk.is_dir():
+        if sk.is_dir() and not foreign(sk):
             for d in sorted(sk.iterdir()):
                 if d.is_dir() and d.name != "synced" and (d / "SKILL.md").is_file() \
                         and not (d / ".claude-plugin" / "plugin.json").is_file() and not foreign(d / "SKILL.md"):
                     items.append(make_item(d / "SKILL.md", "skill", origin=origin, desc_cap=desc_cap))
         ag = base / "agents"
-        if ag.is_dir():
+        if ag.is_dir() and not foreign(ag):
             for f in sorted(ag.glob("*.md")):
                 if not foreign(f):
                     items.append(make_item(f, "agent", origin=origin, desc_cap=desc_cap))
         cm = base / "commands"
-        if cm.is_dir():
+        if cm.is_dir() and not foreign(cm):
             for f in sorted(cm.rglob("*.md")):
                 if not foreign(f):
                     items.append(make_item(f, "command", origin=origin, sub=f.parent.relative_to(cm).parts,

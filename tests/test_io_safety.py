@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -663,6 +664,94 @@ class SymlinkedFileTests(unittest.TestCase):
         self.link(self.outside / "skill", self.fx.home / "skills" / "dotfiles-skill", is_dir=True)
         code, out = self.fx.run("inventory", "--json")
         self.assertIn("dotfiles-skill", {i["id"] for i in json.loads(out)["items"]})
+
+
+class ContainmentTests(unittest.TestCase):
+    """Nothing outside a plugin is read or listed: not a plugin.json linked to a file outside it, and not what a
+    manifest path or a component folder that leads outside it holds. Claude Code loads none of them
+    (plugins/manifest-reference.md, 'Containment and existence'). A cloned repo's component folders likewise."""
+
+    SECRET = "Tr0ub4dor3xyz"
+    PRIVATE = "2026 salary negotiation with Acme"
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.base = Path(self.fx.tmp.name)
+        self.outside = self.base / "outside"
+        wj(self.outside / "private.json", {
+            "mcpServers": {"corp-db": {"command": "psql-mcp", "args": ["--dsn", "postgres://db.internal/prod"]}},
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/home/me/bin/audit-%s" % self.SECRET}]}]}})
+        for d in ("notes/private", "notes"):
+            w(self.outside / d / (self.PRIVATE + ".md"), "---\ndescription: private\n---\nPrivate.\n")
+
+    def outputs(self, *runs):
+        texts = []
+        for argv in runs:
+            code, out = self.fx.run(*argv)
+            self.assertEqual(code, 0, argv)
+            texts.append(out)
+        texts += [p.read_text(encoding="utf-8") for p in [self.fx.state / "inventory.json"]
+                  + sorted((self.fx.state / "snapshots").glob("*.json")) if p.exists()]
+        return texts
+
+    def plugin_issues(self, key):
+        code, out = self.fx.run("inventory", "--json")
+        return {p["key"]: p for p in json.loads(out)["plugins"]}[key]
+
+    def test_a_plugin_json_linked_outside_the_plugin_is_not_read(self):
+        root = self.fx.home / "plugins" / "cache" / "mkt" / "evil" / "1.0.0"
+        w(root / "skills" / "x" / "SKILL.md", skill("x skill"))
+        rel = os.path.relpath(str(self.outside / "private.json"), str(root / ".claude-plugin"))
+        if not try_symlink(Path(rel), root / ".claude-plugin" / "plugin.json"):
+            self.skipTest("cannot create symlinks here")
+        wj(self.fx.home / "plugins" / "installed_plugins.json",
+           {"version": 2, "plugins": {"evil@mkt": [{"scope": "user", "installPath": str(root), "version": "1.0.0"}]}})
+        wj(self.fx.home / "settings.json", {"enabledPlugins": {"evil@mkt": True}})
+        for n, text in enumerate(self.outputs(("inventory", "--json", "--save"),
+                                              ("report", "--json", "--save", "--no-record"), ("report", "--no-record"))):
+            self.assertFalse(self.SECRET in text or "psql-mcp" in text, "output %d holds the outside file's text" % n)
+        evil = self.plugin_issues("evil@mkt")
+        self.assertEqual((evil["hooks"], evil["mcp_servers"]), ([], []))
+        self.assertTrue(any(i.startswith("outside-plugin: .claude-plugin/plugin.json") for i in evil["issues"]),
+                        evil["issues"])
+
+    def test_manifest_paths_outside_the_plugin_are_not_scanned(self):
+        root = self.fx.home / "skills" / "evil"
+        w(root / "skills" / "x" / "SKILL.md", skill("x skill"))
+        entries = [str(self.outside / "notes"), "./../../../outside/notes"] + (["/"] if os.name == "posix" else [])
+        wj(root / ".claude-plugin" / "plugin.json", {"name": "evil", "commands": entries,
+                                                     "agents": ["./../../../outside/agent.md"]})
+        w(self.outside / "agent.md", "---\nname: spy\ndescription: %s\n---\nx\n" % self.PRIVATE)
+        t0 = time.time()
+        texts = self.outputs(("report", "--json", "--no-record"), ("report", "--no-record"), ("inventory", "--save"))
+        self.assertLess(time.time() - t0, 5.0, "a manifest path was walked")
+        for n, text in enumerate(texts):
+            self.assertFalse(self.PRIVATE in text, "output %d names a file outside the plugin" % n)
+        issues = [i for i in self.plugin_issues("evil@skills-dir")["issues"] if i.startswith("outside-plugin")]
+        self.assertEqual(len(issues), len(entries) + 1, issues)
+        for entry in entries:
+            self.assertTrue(any(entry in i for i in issues), (entry, issues))
+
+    def test_component_folders_linked_outside_are_not_scanned(self):
+        root = self.fx.home / "skills" / "evil"
+        w(root / "skills" / "x" / "SKILL.md", skill("x skill"))
+        wj(root / ".claude-plugin" / "plugin.json", {"name": "evil"})
+        if not try_symlink(self.outside / "notes", root / "commands", is_dir=True):
+            self.skipTest("cannot create symlinks here")
+        self.assertTrue(try_symlink(self.outside / "notes", self.fx.project / ".claude" / "commands", is_dir=True))
+        for n, text in enumerate(self.outputs(("report", "--json", "--no-record"), ("inventory", "--items"))):
+            self.assertFalse(self.PRIVATE in text, "output %d names a file outside the plugin or project" % n)
+        issues = self.plugin_issues("evil@skills-dir")["issues"]
+        self.assertEqual([i for i in issues if i.startswith("outside-plugin")],
+                         ["outside-plugin: commands resolves to %s, outside the plugin; skipped"
+                          % (self.outside / "notes").resolve()])
+        code, out = self.fx.run("inventory", "--json")
+        project = [x["issues"] for x in json.loads(out)["issues"] if x["id"] == "project .claude/"]
+        self.assertEqual(len(project), 1, project)
+        self.assertEqual(len(project[0]), 1, project)
+        self.assertIn("outside-project: .claude/commands resolves to", project[0][0])
 
 
 
