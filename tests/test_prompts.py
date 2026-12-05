@@ -181,6 +181,15 @@ class CommandLineTests(unittest.TestCase):
                 with self.subTest(file=path.name, command=cmd):
                     self.assertTrue(cmd.startswith((LAUNCH, PS_LAUNCH)), cmd)
 
+    def test_plugin_root_variable_appears_only_in_launcher_lines(self):
+        # Claude Code substitutes ${CLAUDE_*} variables anywhere in a skill's or agent's body, so prose naming
+        # one shows skill-master's own install path instead (plugins-reference; skills.md).
+        for path in PROMPTS:
+            with self.subTest(file=path.name):
+                self.assertNotIn("${CLAUDE_", read(path).replace(LAUNCH, "").replace(PS_LAUNCH, ""))
+        self.assertIn("the plugin-root variable, CLAUDE_PLUGIN_ROOT, in a hook command stands for that plugin's "
+                      "`path` in the report", norm(section(read(AGENT), "audit")))
+
     def test_every_flag_and_command_named_in_the_prompts_exists(self):
         opts, cmds = cli_names()
         claude = r"`claude plugin [^`]*`"  # Claude Code's own commands, which the user runs
