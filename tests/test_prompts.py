@@ -183,8 +183,13 @@ class CommandLineTests(unittest.TestCase):
 
     def test_every_flag_and_command_named_in_the_prompts_exists(self):
         opts, cmds = cli_names()
+        claude = r"`claude plugin [^`]*`"  # Claude Code's own commands, which the user runs
         for path in PROMPTS:
-            for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", read(path)):
+            for span in re.findall(claude, read(path)):
+                for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", span):
+                    with self.subTest(file=path.name, command=span):
+                        self.assertIn(flag, {"--scope", "--json"})
+            for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", re.sub(claude, "", read(path))):
                 with self.subTest(file=path.name, flag=flag):
                     self.assertIn(flag, opts)
         line = re.search(r"(?m)^Commands:.*$", read(AGENT)).group(0)
@@ -668,6 +673,20 @@ class AuditTests(unittest.TestCase):
         self.assertRegex(audit, r"(?i)organi[sz]ation requires[^.]*never[^.]*REMOVE")
 
 
+    def test_uninstall_names_the_scope_it_was_installed_at(self):
+        # `claude plugin uninstall` defaults to --scope user and exits 1 for a project or local install
+        # (code.claude.com/docs/en/plugins/cli-reference); the report row has the install's scope and repo.
+        line = re.search(r"(?m)^ *- Terminal: .*$", section(read(AGENT), "audit")).group(0)
+        for needle in ("`claude plugin uninstall '<key>' --scope <scope>`", "`scope`", "`project_path`",
+                       "team's committed `.claude/settings.json`", "`claude plugin disable '<key>' --scope local`"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, line)
+        for path in PROMPTS + [README]:
+            for span in re.findall(r"`claude plugin (?:uninstall|disable) [^`]*`", read(path)):
+                with self.subTest(file=path.name, command=span):
+                    self.assertRegex(span, r" --scope (?:<scope>|user|project|local)`$")
+
+
 class AuditSkillTests(unittest.TestCase):
     def test_audit_skill_runs_project_disable_itself(self):
         text = read(AUDIT_SKILL)
@@ -853,7 +872,8 @@ class PromptCliAgreementTests(unittest.TestCase):
 
     FILE_EXTS = ("md", "json", "jsonl", "py", "sh", "yml", "lock")
     FIELD_RE = re.compile(r"`([a-z][a-z0-9]*(?:[_.][a-z][a-z0-9]*)+)`")
-    ONE_WORD_FIELDS = ("required", "path", "projects", "counters", "sources", "center", "large", "issues", "notice")
+    ONE_WORD_FIELDS = ("required", "path", "projects", "counters", "sources", "center", "large", "issues", "notice",
+                       "scope")
     ONLY_PAST_THE_LIMIT = {"output_note"}  # see test_big_outputs_say_so_and_narrow_by_plugin
     NOT_FIELDS = {"claude.ai"}  # a --plugin value, not a key
 

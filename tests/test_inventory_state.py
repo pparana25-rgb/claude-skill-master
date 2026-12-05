@@ -639,6 +639,17 @@ class ReportPluginFieldTests(Home):
         self.assertIn("org@synced: on, required by your organization on claude.ai | %s" % req, out)
         self.assertIn("tool@mkt: on, enabledPlugins true in user settings | %s" % root, out)
 
+    def test_a_project_install_row_says_which_repo_to_uninstall_it_in(self):
+        # `claude plugin uninstall` defaults to --scope user and fails for a project or local install,
+        # which it removes only when run with that scope in the repo it was installed for.
+        self.marketplace("tool@mkt", [{"scope": "project", "projectPath": str(self.project)}])
+        self.marketplace("other@mkt")
+        self.settings("project", {"enabledPlugins": {"tool@mkt": True}})
+        code, out, err = self.cli("report", "--json", "--no-record")
+        rows = {r["key"]: r for r in json.loads(out)["plugins"]}
+        self.assertEqual((rows["tool@mkt"]["scope"], rows["tool@mkt"]["project_path"]), ("project", str(self.project)))
+        self.assertEqual((rows["other@mkt"]["scope"], rows["other@mkt"]["project_path"]), ("user", None))
+
 
 class NotesTests(Home):
     def test_the_notes_claim_no_precision_that_was_not_measured(self):

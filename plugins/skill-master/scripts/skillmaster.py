@@ -2875,6 +2875,7 @@ def cmd_report(ctx, a):
             "required": p["required"],
             "shadowed_by": p["shadowed_by"],
             "scope": p["scope"],
+            "project_path": p["project_path"],  # the repo a project or local install was made for
             "path": p["path"],
             "skills": p["counts"].get("skill", 0),
             "commands": p["counts"].get("command", 0),
