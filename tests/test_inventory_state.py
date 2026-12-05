@@ -296,16 +296,18 @@ class MarketplaceStateTests(Home):
         self.assertIn("tool:fresh", self.items())
 
     def test_a_local_folder_marketplace_plugin_needs_no_install_record(self):
-        # A file source counts when the file sits in <root>/.claude-plugin/; a bare source name resolves
-        # under metadata.pluginRoot (marketplace-reference.md, 'Relative path plugin source').
+        # A file source counts when the file sits in <root>/.claude-plugin/, and that file is the catalog
+        # whatever its name; a bare source name resolves under metadata.pluginRoot (marketplace-reference.md,
+        # 'Relative path plugin source').
         market = self.base / "market"
-        wj(market / ".claude-plugin" / "marketplace.json",
-           {"name": "mkt", "metadata": {"pluginRoot": "./plugins"}, "plugins": [{"name": "tool", "source": "tool"}]})
+        catalog = {"name": "mkt", "metadata": {"pluginRoot": "./plugins"}, "plugins": [{"name": "tool", "source": "tool"}]}
+        wj(market / ".claude-plugin" / "team.json", catalog)
         live = self.plugin(market / "plugins" / "tool", "tool")
-        for kind, path in (("directory", market), ("file", market / ".claude-plugin" / "marketplace.json")):
+        for kind, path in (("directory", market), ("file", market / ".claude-plugin" / "team.json")):
             with self.subTest(source=kind):
                 wj(self.home / "plugins" / "known_marketplaces.json",
                    {"mkt": {"source": {"source": kind, "path": str(path)}, "installLocation": str(path)}})
+                wj(market / ".claude-plugin" / "marketplace.json", catalog if kind == "directory" else {"plugins": []})
                 self.assertNotIn("tool@mkt", self.plugins(), "not loaded while nothing enables it")
                 self.settings("project", {"enabledPlugins": {"tool@mkt": True}})
                 p = self.plugins()["tool@mkt"]

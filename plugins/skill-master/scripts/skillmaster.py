@@ -970,12 +970,12 @@ def _in_place_plugins(proot):
             continue
         path = Path(path).expanduser()
         if src.get("source") == "directory":
-            root = path
+            root, catalog = path, path / ".claude-plugin" / "marketplace.json"
         elif src.get("source") == "file" and path.parent.name == ".claude-plugin":
-            root = path.parent.parent
+            root, catalog = path.parent.parent, path
         else:
             continue
-        m = load_json(root / ".claude-plugin" / "marketplace.json")
+        m = load_json(catalog)
         if not isinstance(m, dict) or not isinstance(m.get("plugins"), list):
             continue
         meta = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
