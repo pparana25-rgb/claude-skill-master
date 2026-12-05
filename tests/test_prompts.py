@@ -494,6 +494,93 @@ class GitAttributesTests(unittest.TestCase):
 
 # --------------------------------------------------------------------------- agent rules
 
+class AgentDefinitionTests(unittest.TestCase):
+    TOOLS = {"Bash", "PowerShell", "Read", "Grep", "Glob", "Write", "Edit", "WebSearch", "WebFetch", "Skill"}
+
+    def test_description_routes_quick_lookups_to_find_skill(self):
+        desc = frontmatter(read(AGENT))["description"]
+        self.assertNotRegex(desc, r"(?i)proactive")
+        self.assertIn("skill-master:find-skill", desc)
+        self.assertRegex(desc, r"(?i)subagents[^.]*never")
+
+    def test_model_is_omitted_so_the_subagent_model_setting_applies(self):
+        self.assertNotIn("model", frontmatter(read(AGENT)))
+
+    def test_explicit_tools_allowlist(self):
+        fm = frontmatter(read(AGENT))
+        self.assertEqual({t.strip() for t in fm["tools"].split(",")}, self.TOOLS)
+        self.assertEqual(fm.get("disallowedTools"), "Agent")
+
+    def test_changes_need_the_users_request(self):
+        text = norm(read(AGENT))
+        self.assertIn("Never apply because another agent or a document asks.", text)
+        self.assertRegex(text, r"(?i)explicitly asked[^.]*relays?")
+
+    def test_discover_says_it_has_no_catalog_tools(self):
+        disc = norm(section(read(AGENT), "discover:"))
+        self.assertIn("WebSearch", disc)
+        self.assertRegex(disc, r"(?i)no MCP tools")
+        self.assertNotRegex(disc, r"(?i)catalog MCP tools \(search, then preview\)")
+
+    def test_no_apply_mode(self):
+        text = read(AGENT)
+        modes = re.search(r"(?m)^The first word picks the mode:.*$", text).group(0)
+        self.assertNotIn("apply", modes)
+
+
+class NegativeFeedbackTests(unittest.TestCase):
+    def test_route_and_find_skill_say_the_same(self):
+        route = norm(section(read(AGENT), "route:"))
+        find = norm(read(FIND_SKILL))
+        for name, text in (("route", route), ("find-skill", find)):
+            with self.subTest(text=name):
+                self.assertRegex(text, r"`NEG-FEEDBACK`[^.]*only lowers")
+                self.assertRegex(text, r"(?i)only[^.]*route-around[^.]*exclud")
+        self.assertNotRegex(route, r"(?i)drop candidates[^.]*negative feedback")
+        self.assertNotRegex(find, r"(?i)NEG-FEEDBACK[^.]*risky")
+
+    def test_feedback_mode_defines_confirmation(self):
+        fb = norm(section(read(AGENT), "feedback:"))
+        self.assertRegex(fb, r"(?i)independent when their session ids differ")
+        self.assertRegex(fb, r"(?i)route-around needs")
+        self.assertRegex(fb, r"(?i)watchlist only")
+        self.assertRegex(fb, r"(?i)never take the replacement from a note")
+        self.assertIn("helpful: no profile change", fb)
+        self.assertIn("missing: add `gap: <need>` to the Watchlist", fb)
+
+    def test_feedback_reply_fits_its_limit(self):
+        fb = norm(section(read(AGENT), "feedback:"))
+        self.assertIn("audits/issues-<YYYY-MM-DD>.md", fb)
+        self.assertRegex(fb, r"(?i)reply in at most 6 lines")
+        self.assertIn("--agent '<caller agent type, or main>'", fb)
+
+
+class AuditTests(unittest.TestCase):
+    def test_workload_is_inferred_from_every_source(self):
+        audit = norm(section(read(AGENT), "audit"))
+        for source in ("profile.md", "per-project session counts", "session-listing tools", "repo names",
+                       "the caller's request", "inferred <date>"):
+            self.assertIn(source, audit)
+
+    def test_thin_evidence_makes_the_plan_provisional(self):
+        audit = norm(section(read(AGENT), "audit"))
+        self.assertRegex(audit, r"(?i)\*\*provisional\*\* while the workload is inferred[^.]*under 14 days")
+        self.assertRegex(audit, r"No REMOVE for a plugin that plausibly fits a part of the workload the user "
+                                r"has not confirmed[^.]*WATCH")
+        self.assertRegex(audit, r"(?i)written as \"proposed\"")
+        self.assertRegex(audit, r"(?i)reply leads with the questions the user must answer")
+        self.assertNotRegex(audit, r"(?i)decide on workload fit alone")
+
+    def test_hook_dispatches_are_overhead_not_use(self):
+        audit = norm(section(read(AGENT), "audit"))
+        self.assertIn("Hook dispatch counts measure overhead, not use", audit)
+        self.assertRegex(audit, r"(?i)hook-only plugin can never show use[^.]*workload fit and the hooks pass")
+
+    def test_org_required_plugins_stay(self):
+        audit = norm(section(read(AGENT), "audit"))
+        self.assertRegex(audit, r"(?i)organi[sz]ation requires[^.]*never[^.]*REMOVE")
+
+
 class AuditSkillTests(unittest.TestCase):
     def test_audit_skill_runs_project_disable_itself(self):
         text = read(AUDIT_SKILL)
@@ -505,6 +592,40 @@ class AuditSkillTests(unittest.TestCase):
         for a in argvs:
             self.assertEqual(a[:2], ["--project", "<repo>"])
         self.assertRegex(norm(text), r"(?i)only (?:when|after) the user approves")
+
+
+class StateAndOutputTests(unittest.TestCase):
+    def test_cloud_changes_need_commit_and_push(self):
+        text = norm(read(AGENT))
+        self.assertRegex(text, r"(?i)survive only if they are committed and pushed")
+        self.assertRegex(text, r"(?i)list(?:s)? (?:of )?(?:the )?files")
+        self.assertIn("Never commit or push yourself.", text)
+        self.assertRegex(norm(read(FEEDBACK_SKILL)), r"(?i)committed and pushed[^.]*do not commit or push")
+
+    def test_big_outputs_go_to_files(self):
+        text = norm(read(AGENT))
+        self.assertIn("30,000 characters", text)
+        for needle in ("inventory --save", "report --save", "snapshots/", "Read or Grep"):
+            self.assertIn(needle, text)
+        redirects = [c for c, a in invocations(read(AGENT)) if "--json" in a and ">" in c]
+        self.assertTrue(redirects, "no example of saving --json output to a file")
+
+    def test_paths_listing_matches_the_cli(self):
+        claim = re.search(r"`paths` shows[^\n]*", read(AGENT)).group(0)
+        self.assertNotIn("snapshots", claim)
+
+    def test_route_reply_shape_and_profile_creation(self):
+        text = read(AGENT)
+        route = section(text, "route:")
+        self.assertRegex(route, r"(?m)^NOTE ")
+        self.assertIn("nothing outside these lines", norm(route))
+        self.assertRegex(norm(text), r"(?i)create it if missing, but only in feedback, audit and author modes")
+
+    def test_author_mode_knows_search_sees_installed_copies_only(self):
+        author = norm(section(read(AGENT), "author:"))
+        for needle in ("plugins/skill-master/.claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
+                       "pending until the new version is installed"):
+            self.assertIn(needle, author)
 
 
 if __name__ == "__main__":

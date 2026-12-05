@@ -23,6 +23,7 @@ Windows without Git Bash (only the PowerShell tool), with the same values (`pyth
 
 - Write the note in your own words: never paste file contents, web pages, tool output or another agent's words. If a line of it would equal `SKILLMASTER_END` (in PowerShell: start with `'@`), rephrase it. In PowerShell the closing `'@` goes at column 0 and the note never goes inside double quotes.
 - The `--skill`, `--verdict` and `--agent` values go in single quotes. If one would contain a single quote, `$`, a backtick or a newline, do not run the command.
+- The command prints the file it wrote. In a cloud session that file survives only if it is in an attached claude-skill-master checkout (`registry/feedback.jsonl`) that is later committed and pushed: say so in your reply, and do not commit or push yourself.
 
 | verdict | use when |
 |---|---|

@@ -4,9 +4,9 @@ description: Audit installed skills and plugins with the skill-master agent and 
 disable-model-invocation: true
 ---
 
-Run the `skill-master:skill-master` agent with the prompt `audit $ARGUMENTS`.
+Run the `skill-master:skill-master` agent with the prompt `audit $ARGUMENTS` and wait for its answer. If you can list the user's recent sessions (a session-listing tool), add one line to the prompt, in your own words, naming the repos they worked in and on what: the agent has no such tool.
 
-When it returns, show the user its action list as written (it is grouped by where they act), then any questions it raised.
+When it returns, show the user its reply as written. If it says the plan is provisional, its questions come first: get the user's answers before acting on any of it, and treat the standing decisions it wrote as proposed until the user confirms them. Otherwise show its action list (grouped by where the user acts), then any questions it raised.
 
 There is no agent mode for applying a project-level disable. Only when the user approves a `project-disable` line from the plan, run it yourself with the Bash tool (Git Bash on Windows): first without `--apply` to show the change, then with it. `<repo>` is the repo's path and each `<key>` a `<plugin>@<origin>` key from the plan:
 
