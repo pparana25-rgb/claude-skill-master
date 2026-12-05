@@ -349,6 +349,21 @@ class ProjectDisableWriteTests(unittest.TestCase):
             os.umask(old)
         self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o644)
 
+    @unittest.skipUnless(os.name == "posix", "file modes are POSIX")
+    def test_files_in_the_state_dir_stay_owner_only(self):
+        # only the project's settings file is meant for others to read: inventory.json and report
+        # snapshots keep mkstemp's 0600 whatever the umask
+        old = os.umask(0o022)
+        try:
+            self.fx.run("inventory", "--save")
+            self.fx.run("report", "--save", "--no-record")
+        finally:
+            os.umask(old)
+        saved = [p for p in self.fx.state.rglob("*.json")]
+        self.assertTrue(any(p.name == "inventory.json" for p in saved) and len(saved) >= 2, saved)
+        self.assertEqual({p.name: stat.S_IMODE(p.stat().st_mode) for p in saved},
+                         {p.name: 0o600 for p in saved})
+
     def test_keeps_indentation_key_order_and_final_newline(self):
         for indent, end in ((4, "\n"), ("\t", "\n"), (2, "")):
             data = {"model": "opus", "enabledPlugins": {"beta@synced": False}, "permissions": {"allow": ["Bash(ls)"]}}

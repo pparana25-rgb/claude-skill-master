@@ -203,13 +203,15 @@ def read_jsonl(path):
     return out
 
 
-def atomic_write(path, text):
+def atomic_write(path, text, shared=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=path.suffix)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        if os.name == "posix":  # mkstemp makes the file 0600: keep the target's mode, or the umask default
+        if shared and os.name == "posix":
+            # mkstemp makes the file owner-only (0600), right for the state dir. A file others read too
+            # (a project's settings, e.g. by CI under another uid) keeps its mode, or gets the umask default.
             try:
                 mode = os.stat(str(path)).st_mode & 0o777
             except OSError:
@@ -1763,7 +1765,7 @@ def cmd_project_disable(ctx, a):
     if a.apply:
         if _read_bytes(target) != raw:
             die("%s changed while this ran; nothing written. Run it again." % target)
-        atomic_write(target, after)
+        atomic_write(target, after, shared=True)
         if _in_git_worktree(proj):
             print("written: %s  (commit it so every environment, cloud included, picks it up)" % target)
         else:
