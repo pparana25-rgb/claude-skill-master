@@ -380,7 +380,53 @@ class ProjectDisableWriteTests(unittest.TestCase):
     def test_diff_of_a_file_without_a_final_newline_keeps_lines_apart(self):
         self.settings.write_text('{"enabledPlugins": {"beta@synced": false}}', encoding="utf-8")
         code, out = self.fx.run("project-disable", "gamma@synced")
-        self.assertIn('-{"enabledPlugins": {"beta@synced": false}}\n+{\n', out)
+        self.assertIn('-{"enabledPlugins": {"beta@synced": false}}\n'
+                      '+{"enabledPlugins": {"beta@synced": false, "gamma@synced": false}}\n', out)
+
+    # A hand-formatted file: inline arrays and objects, a \u escape and 1e3, which json.dumps would rewrite
+    HAND = ('{\n'
+            '  "permissions": {\n'
+            '    "allow": ["Bash(npm test)", "Read"],\n'
+            '    "deny": []\n'
+            '  },\n'
+            '  "statusLine": {"type": "command", "command": "~/bin/status"},\n'
+            '  "env": {\n'
+            '    "GREETING": "caf\\u00e9",\n'
+            '    "RATIO": 1e3\n'
+            '  }%s\n'
+            '}\n')
+    MEMBER = ',\n  "enabledPlugins": {\n    %s\n  }'
+
+    def test_only_the_enabled_plugins_member_changes_in_a_hand_formatted_file(self):
+        one = self.HAND % (self.MEMBER % '"a@b": true')
+        cases = [  # (file, argv, the file afterwards)
+            (one, ["c@d"], self.HAND % (self.MEMBER % '"a@b": true,\n    "c@d": false')),
+            (one, ["a@b"], self.HAND % (self.MEMBER % '"a@b": false')),
+            (one, ["a@b", "--revert"], self.HAND % ""),
+            (self.HAND % "", ["c@d"], self.HAND % (self.MEMBER % '"c@d": false')),
+            ('{"model": "opus", "enabledPlugins": {"a@b": true}, "x": [1,2]}\n', ["c@d"],
+             '{"model": "opus", "enabledPlugins": {"a@b": true, "c@d": false}, "x": [1,2]}\n'),
+            ('{"enabledPlugins": {"a@b": false}, "x": [1,2]}', ["a@b", "--revert"], '{"x": [1,2]}'),
+            ('{"x": [1,2], "enabledPlugins": {"a@b": false}}', ["a@b", "--revert"], '{"x": [1,2]}'),
+            ('{\n  "enabledPlugins": {"a@b": false}\n}\n', ["a@b", "--revert"], '{}\n'),
+            ('{}\n', ["c@d"], '{\n  "enabledPlugins": {\n    "c@d": false\n  }\n}\n'),
+        ]
+        for text, argv, expected in cases:
+            with self.subTest(text=text, argv=argv):
+                self.settings.write_text(text, encoding="utf-8")
+                code, out = self.fx.run("project-disable", *argv)
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), text, "a dry run writes nothing")
+                code, out = self.fx.run("project-disable", *(argv + ["--apply"]))
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), expected)
+                self.assertNotIn("rewritten", out)
+
+    def test_a_duplicated_enabled_plugins_member_falls_back_to_a_full_rewrite(self):
+        self.settings.write_text('{"enabledPlugins": {"a@b": true}, "x": 1, "enabledPlugins": {"c@d": false}}\n',
+                                 encoding="utf-8")
+        code, out = self.fx.run("project-disable", "c@d", "--revert", "--apply")
+        self.assertIn("the whole file is rewritten", out)
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), {"x": 1})
 
     def test_keeps_crlf_line_endings(self):
         data = {"model": "opus", "enabledPlugins": {"beta@synced": False}}

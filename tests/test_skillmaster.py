@@ -386,7 +386,7 @@ class OverlapReportDisableTests(unittest.TestCase):
         target = self.fx.project / ".claude" / "settings.json"
         before = target.read_text()
         code, out = self.fx.run("project-disable", "gamma@synced")
-        self.assertIn('+    "gamma@synced": false', out)
+        self.assertIn('+{"enabledPlugins": {"beta@synced": false, "gamma@synced": false}}', out)
         self.assertEqual(target.read_text(), before, "dry run writes nothing")
         self.fx.run("project-disable", "gamma@synced", "--apply")
         self.assertFalse(json.loads(target.read_text())["enabledPlugins"]["gamma@synced"])

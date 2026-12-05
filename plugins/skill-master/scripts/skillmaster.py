@@ -3278,6 +3278,75 @@ def _diff_lines(text):
     return (text if not text or text.endswith("\n") else text + "\n").splitlines(True)
 
 
+_JSON_WS = re.compile(r"[ \t\n\r]*")
+
+
+def _top_level_members(text):
+    """(members, open, close) of the JSON object `text` holds: each member as (key, key start, value start,
+    value end), and the offsets of its braces. None if the text is not one object."""
+    dec, members = json.JSONDecoder(), []
+    i = _JSON_WS.match(text).end()
+    if text[i:i + 1] != "{":
+        return None
+    start, i = i, _JSON_WS.match(text, i + 1).end()
+    while text[i:i + 1] == '"':
+        key, j = json.decoder.scanstring(text, i + 1)
+        j = _JSON_WS.match(text, j).end()
+        if text[j:j + 1] != ":":
+            return None
+        v = _JSON_WS.match(text, j + 1).end()
+        end = dec.raw_decode(text, v)[1]
+        members.append((key, i, v, end))
+        i = _JSON_WS.match(text, end).end()
+        if text[i:i + 1] != ",":
+            break
+        i = _JSON_WS.match(text, i + 1).end()
+    if text[i:i + 1] != "}" or text[i + 1:].strip():
+        return None
+    return members, start, i
+
+
+def _splice_enabled_plugins(text, ep, indent):
+    """`text` (a settings object) with only its top-level enabledPlugins member changed to `ep`, added
+    before the closing brace, or removed with its comma when `ep` is empty. Every other byte is kept, so
+    the diff of a hand-formatted file shows only that member. None when it cannot be done."""
+    try:
+        found = _top_level_members(text)
+    except (ValueError, RecursionError):
+        return None
+    if found is None:
+        return None
+    members, start, close = found
+
+    def value(multiline, line_start):
+        if not multiline:
+            return json.dumps(ep, ensure_ascii=False)
+        pad = re.match(r"[ \t]*", text[line_start:]).group(0)  # the indent of the member's line
+        return json.dumps(ep, indent=indent, ensure_ascii=False).replace("\n", "\n" + pad)
+
+    hits = [n for n, m in enumerate(members) if m[0] == "enabledPlugins"]
+    if not members:
+        return text[:start] + json.dumps({"enabledPlugins": ep}, indent=indent, ensure_ascii=False) + text[close + 1:]
+    if not hits:
+        last = members[-1]
+        gap = text[(members[-2][3] if len(members) > 1 else start + 1):last[1]]  # before the last key
+        gap = gap[gap.find(",") + 1:] if len(members) > 1 else gap
+        multiline = "\n" in gap
+        member = '"enabledPlugins": ' + value(multiline, text.rfind("\n", 0, last[1]) + 1)
+        return text[:last[3]] + "," + (gap if multiline else " ") + member + text[last[3]:]
+    n = hits[-1]  # json and Claude Code take the last of duplicated keys
+    key, k0, v0, v1 = members[n]
+    if ep:
+        old = text[v0:v1]
+        multiline = "\n" in old or (old.replace(" ", "") == "{}" and "\n" in text[start:close])
+        return text[:v0] + value(multiline, text.rfind("\n", 0, k0) + 1) + text[v1:]
+    if len(members) == 1:
+        return text[:start] + "{}" + text[close + 1:]
+    if n + 1 < len(members):
+        return text[:k0] + text[members[n + 1][1]:]
+    return text[:members[n - 1][3]] + text[v1:]
+
+
 def cmd_project_disable(ctx, a):
     proj = Path(a.project_dir).expanduser().resolve() if a.project_dir else ctx.project_root
     for k in a.plugins:
@@ -3318,9 +3387,21 @@ def cmd_project_disable(ctx, a):
         data["enabledPlugins"] = ep
     else:
         data.pop("enabledPlugins", None)
-    # keep the file's indent, key order and final newline, so the diff shows only the keys that changed
-    after = json.dumps(data, indent=_json_indent(before), ensure_ascii=False)
-    after += "\n" if before.endswith("\n") or not before else ""
+    # change only the enabledPlugins member, so the diff shows only the keys that changed
+    after = _splice_enabled_plugins(before, ep, _json_indent(before)) if before else None
+    if after is not None:
+        try:
+            check = parse_json(after)
+        except ValueError:
+            check = None
+        if not isinstance(check, dict) or list(check) != list(data) or check.get("enabledPlugins") != data.get(
+                "enabledPlugins"):
+            after = None  # e.g. a duplicated enabledPlugins key, whose other copy would take over
+    if after is None:
+        if before:
+            say("note: could not change enabledPlugins alone in %s; the whole file is rewritten", target)
+        after = json.dumps(data, indent=_json_indent(before), ensure_ascii=False)
+        after += "\n" if before.endswith("\n") or not before else ""
     diff = "".join(difflib.unified_diff(_diff_lines(before), _diff_lines(after),
                                         str(target) + " (before)", str(target) + " (after)"))
     print("\n".join(clean(x) for x in diff.split("\n")) if diff else "no change")  # the file's text is quoted
