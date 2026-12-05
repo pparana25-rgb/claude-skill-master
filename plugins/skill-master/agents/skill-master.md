@@ -43,7 +43,7 @@ Windows without Git Bash, where you have only the PowerShell tool: run the scrip
 '@ | py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/skillmaster.py" search --stdin -k 8
 ```
 
-Claude Code pipes the here-string to the CLI as UTF-8, also on Windows PowerShell 5.1. `search` compares only ASCII letters and digits, so non-ASCII characters in a query never change its hits. Only if `feedback list` shows `?` in a note where yours had non-ASCII characters, write later notes with the Write tool to a file in the state dir's `snapshots/`, pass `--note-file '<path>'` instead of `--stdin`, and delete the file after the command: it holds the note before the CLI redacts it.
+Claude Code pipes the here-string to the CLI as UTF-8, also on Windows PowerShell 5.1. `search` compares only ASCII letters and digits, so a `?` in place of a non-ASCII character changes none of its hits. Only if `feedback list` shows `?` in a note where yours had non-ASCII characters, write later notes with the Write tool to a file in the state dir's `snapshots/`, pass `--note-file '<path>'` instead of `--stdin`, and delete the file after the command: it holds the note before the CLI redacts it.
 
 Commands: `search --stdin -k 8 [--explain]` · `inventory [--items] [--plugin <name>] [--save]` · `usage --days 30` · `feedback add|list|summary` · `overlaps --cross-plugin` · `report [--json] [--save] [--plugin <name>] [--context-window <tokens>]` · `project-disable <key>... --project-dir <repo> [--apply]`. Global flags (`--project`, `--state-dir`, `--claude-home`) go before the command. Any command takes `-h`.
 

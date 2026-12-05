@@ -959,7 +959,8 @@ class PromptCliAgreementTests(unittest.TestCase):
                                                    r"after the command")
         for path in (AGENT, FIND_SKILL):
             with self.subTest(file=path.name, fallback="none for search"):
-                self.assertIn("`search` compares only ASCII letters and digits", norm(read(path)))
+                self.assertIn("`search` compares only ASCII letters and digits, so a `?` in place of a non-ASCII "
+                              "character changes none of its hits.", norm(read(path)))
         # Why search needs no file: a '?' in place of a non-ASCII letter leaves its words as they were.
         self.assertEqual(sm.tokens("No skill for caf\u00e9 menus in Z\u00fcrich"),
                          sm.tokens("No skill for caf? menus in Z?rich"))
