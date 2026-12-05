@@ -152,6 +152,152 @@ def cli_names():
     return opts, cmds
 
 
+# --------------------------------------------------------------------------- command lines
+
+class CommandLineTests(unittest.TestCase):
+    def test_every_command_line_parses_with_the_cli(self):
+        seen = 0
+        for path in COMMAND_FILES + [WORKFLOW]:
+            for cmd, argv in invocations(read(path)):
+                seen += 1
+                with self.subTest(file=path.name, command=cmd):
+                    self.assertTrue(argv, "no subcommand")
+                    self.assertIsNone(parse_error(argv))
+        self.assertGreaterEqual(seen, 12)
+
+    def test_each_prompt_runs_the_launcher(self):
+        for path in PROMPTS + [README]:
+            with self.subTest(file=path.name):
+                cmds = [c for c, _ in invocations(read(path))]
+                self.assertTrue(any("skillmaster.sh" in c for c in cmds), cmds)
+
+    def test_prompts_call_the_launcher_by_its_substituted_path(self):
+        for path in PROMPTS:
+            for cmd, _ in invocations(read(path)):
+                with self.subTest(file=path.name, command=cmd):
+                    self.assertTrue(cmd.startswith((LAUNCH, PS_LAUNCH)), cmd)
+
+    def test_every_flag_and_command_named_in_the_prompts_exists(self):
+        opts, cmds = cli_names()
+        for path in PROMPTS:
+            for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", read(path)):
+                with self.subTest(file=path.name, flag=flag):
+                    self.assertIn(flag, opts)
+        line = re.search(r"(?m)^Commands:.*$", read(AGENT)).group(0)
+        listing = line.split("`. ", 1)[0]  # the list ends at the first sentence break
+        for span in re.findall(r"`([^`]+)`", listing):
+            with self.subTest(command=span):
+                self.assertIn(span.split()[0], cmds)
+
+    def test_no_bare_python3_or_eof_heredocs(self):
+        for path in COMMAND_FILES:
+            text = read(path)
+            with self.subTest(file=path.name):
+                self.assertNotRegex(text, r"<<-?\s*['\"]?EOF\b")
+                for code in code_spans(text):
+                    for m in re.finditer(r"(?m)(?:^|[;&|(])\s*python3(?:\.\d+)?[ \t]+(\S+[ \t]*\S*)", code):
+                        # Only the dev test command may name python3, next to its Windows form.
+                        self.assertTrue(m.group(1).startswith("-m unittest"), m.group(0))
+                        self.assertIn("py -3 -m unittest", text)
+
+    def test_no_shell_variables_or_find_fallbacks(self):
+        # Shell state does not persist between Bash calls, and the find fallback
+        # missed real install layouts and could pick a planted copy.
+        for path in PROMPTS:
+            text = read(path)
+            with self.subTest(file=path.name):
+                self.assertNotIn("$SM", text)
+                self.assertNotRegex(text, r"(?m)\bSM=")
+                self.assertNotRegex(text, r"\bfind [~\"$/]")
+                self.assertNotIn("once per run", text)
+
+
+class HeredocTests(unittest.TestCase):
+    def test_heredocs_use_the_quoted_rare_delimiter(self):
+        for path in COMMAND_FILES:
+            text = read(path)
+            for m in re.finditer(r"<<-?[ \t]*(['\"]?)(\w+)\1", text):
+                with self.subTest(file=path.name, heredoc=m.group(0)):
+                    self.assertEqual(m.group(2), DELIM)
+                    self.assertEqual(m.group(1), "'")
+        for path in (AGENT, FIND_SKILL, FEEDBACK_SKILL):
+            for block in re.findall(r"(?ms)^```bash\n(.*?)^```", read(path)):
+                if "<<'%s'" % DELIM in block:
+                    with self.subTest(file=path.name):
+                        self.assertEqual(block.splitlines()[-1].strip(), DELIM)
+
+    def test_free_text_rules(self):
+        for path in (AGENT, FIND_SKILL, FEEDBACK_SKILL):
+            text = norm(read(path))
+            with self.subTest(file=path.name):
+                self.assertRegex(text, r"(?i)in your own words")
+                self.assertRegex(text, r"(?i)never past\w* file contents, web pages, tool output or another agent's words")
+                self.assertRegex(text, r"(?i)would equal `%s`[^.]*rephrase" % DELIM)
+
+    def test_values_go_in_single_quotes(self):
+        for path in (AGENT, FEEDBACK_SKILL, AUDIT_SKILL):
+            text = read(path)
+            with self.subTest(file=path.name):
+                self.assertRegex(norm(text), r"(?i)single quote, `\$`, a backtick or a newline, do not run")
+                for flag in re.findall(r"--(?:skill|agent|verdict|project) (\S+)", text):
+                    self.assertTrue(flag.startswith("'"), flag)
+
+    @unittest.skipIf(os.name == "nt", "runs the skill's bash template with sh")
+    def test_feedback_template_keeps_hostile_text_as_data(self):
+        sh = shutil.which("sh")
+        if not sh:
+            self.skipTest("no sh")
+        block = re.search(r"(?ms)^```bash\n(.*?)^```", read(FEEDBACK_SKILL)).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            from_note, from_value = base / "ran-from-note", base / "ran-from-value"
+            note = "\n".join(["The compose example in this skill is wrong:", "cat > compose.yml <<EOF", "EOF",
+                              "touch '%s'" % from_note, "EOF"])
+            script = block.replace("${CLAUDE_PLUGIN_ROOT}", str(PLUGIN))
+            script = re.sub(r"--skill '<[^']*>'", "--skill 'none'", script)
+            script = re.sub(r"--verdict '<[^']*>'", "--verdict 'wrong'", script)
+            script = re.sub(r"--agent '<[^']*>'", lambda m: "--agent 'tester$(touch %s)'" % from_value, script)
+            script = re.sub(r"(?m)^<[^\n]*>$", lambda m: note, script)
+            env = dict(os.environ, HOME=str(base), USERPROFILE=str(base), CLAUDE_CONFIG_DIR=str(base / "claude"),
+                       SKILL_MASTER_HOME=str(base / "state"), CLAUDE_PROJECT_DIR=str(base))
+            proc = subprocess.run([sh, "-c", script], cwd=str(base), env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            self.assertFalse(from_note.exists(), "a note line ran as a command")
+            self.assertFalse(from_value.exists(), "a quoted value ran as a command")
+            rec = json.loads((base / "state" / "feedback.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            self.assertIn("<<EOF EOF touch", rec["note"])
+            self.assertTrue(rec["note"].endswith("EOF"), rec["note"])
+            self.assertIn("tester$(touch", rec["agent"])
+
+
+class PowerShellFormTests(unittest.TestCase):
+    def test_bash_tool_note_and_one_powershell_form(self):
+        for path in PROMPTS:
+            text = read(path)
+            with self.subTest(file=path.name):
+                self.assertIn("Bash tool (Git Bash on Windows)", norm(text))
+                self.assertIn(PS_LAUNCH, text)
+                self.assertRegex(norm(text), r"`python` (?:instead of `py -3` )?when py is missing")
+                self.assertNotIn("OutputEncoding", text)
+
+    def test_here_strings_are_single_quoted_and_close_at_column_0(self):
+        for path in (AGENT, FIND_SKILL, FEEDBACK_SKILL):
+            text = read(path)
+            blocks = re.findall(r"(?ms)^```powershell\n(.*?)^```", text)
+            with self.subTest(file=path.name):
+                self.assertTrue(blocks)
+                self.assertRegex(norm(text), r"(?i)closing `'@` goes at column 0")
+                self.assertRegex(norm(text), r"(?i)never (?:goes )?inside double quotes")
+            for block in blocks:
+                lines = block.splitlines()
+                with self.subTest(file=path.name, block=lines[-1]):
+                    self.assertEqual(lines[0], "@'")
+                    self.assertTrue(lines[-1].startswith("'@ | " + PS_LAUNCH), lines[-1])
+                    self.assertIn("--stdin", lines[-1])
+                    self.assertNotIn('@"', block)
+
+
 # --------------------------------------------------------------------------- launcher
 
 class LauncherFileTests(unittest.TestCase):
@@ -344,6 +490,21 @@ class GitAttributesTests(unittest.TestCase):
         code, text = self.merge_two_appends(None)
         self.assertNotEqual(code, 0)
         self.assertIn("<<<<<<<", text)
+
+
+# --------------------------------------------------------------------------- agent rules
+
+class AuditSkillTests(unittest.TestCase):
+    def test_audit_skill_runs_project_disable_itself(self):
+        text = read(AUDIT_SKILL)
+        self.assertNotIn("apply project-disable", text)
+        self.assertRegex(norm(text), r"(?i)no agent mode")
+        argvs = [argv for _, argv in invocations(text) if "project-disable" in argv]
+        self.assertTrue(any("--apply" not in a for a in argvs), "no dry run")
+        self.assertTrue(any("--apply" in a for a in argvs), "no apply")
+        for a in argvs:
+            self.assertEqual(a[:2], ["--project", "<repo>"])
+        self.assertRegex(norm(text), r"(?i)only (?:when|after) the user approves")
 
 
 if __name__ == "__main__":

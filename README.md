@@ -54,7 +54,7 @@ To make routing automatic, add this line to `~/.claude/CLAUDE.md`, or to a repo'
 
 ## Where data lives
 
-`python3 plugins/skill-master/scripts/skillmaster.py paths` prints it. The first match wins:
+`sh plugins/skill-master/scripts/skillmaster.sh paths`, run from a checkout of this repo, prints it. The first match wins:
 
 1. `$SKILL_MASTER_HOME`
 2. `registry/` of a checkout of this repo at `~/claude-skill-master` or `/home/user/claude-skill-master` (cloud sessions with this repo attached)
@@ -71,6 +71,8 @@ Cloud containers are wiped when a session ends. Anything written outside an atta
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+On Windows: `py -3 -m unittest discover -s tests -v`.
 
 ```bash
 claude plugin validate . && claude plugin validate ./plugins/skill-master
