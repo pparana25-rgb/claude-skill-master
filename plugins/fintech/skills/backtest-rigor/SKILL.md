@@ -30,7 +30,7 @@ Freeze it: commit the file alone as its first commit, then `git tag -a prereg/<s
 - Fill options at `mid + f * (ask - bid) / 2` with f in [0.5, 1] for buys (minus for sells); never at `lastPrice`, which can be days old.
 - yfinance has no historical option chains: `Ticker.option_chain(date)` takes an expiry, not an as-of date. Backtest options only on chains you snapshot forward yourself (dated files, step 1 checksums) or on a paid history. Never price a past trade with today's chain or today's IV.
 - `yf.download` defaults to `auto_adjust=True` (yfinance 1.8.0): past prices are rescaled by later splits and dividends, so price-level filters ("close > $5"), strike moneyness and share counts are wrong historically. Use unadjusted closes (`auto_adjust=False`) for levels and strikes, adjusted ones for returns.
-- Keep both tests below as pytest regression tests for every signal function (pure: DataFrame in, Series out):
+- Keep both tests below as pytest regression tests for every signal function (pure: DataFrame in, Series out; `my_signal` is the one under test):
 
 ```python
 import numpy as np, pandas as pd

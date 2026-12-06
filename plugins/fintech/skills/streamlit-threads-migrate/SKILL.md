@@ -9,8 +9,7 @@ Threads, API migration and ports only. Everything else about Streamlit (layout, 
 
 ## 1. Scope first
 
-- Read the installed version before advising: `python -c "import streamlit; print(streamlit.__version__)"`. Several APIs below exist only from a given release; say which.
-- Streamlit 1.66+ requires Python 3.11+ (1.65 allowed 3.10).
+- Read the installed version before advising: `python -c "import streamlit; print(streamlit.__version__)"`. Several APIs below exist only from a given release; say which. Streamlit 1.66+ requires Python 3.11+ (1.65 allowed 3.10).
 - Never upgrade Streamlit, Python or yfinance without asking.
 
 ## 2. Migration map
@@ -138,9 +137,7 @@ Session state is per browser tab and lost on refresh; the registry survives refr
 ## 5. What these are not
 
 - `@st.fragment(parallel=True)` (1.58+) only runs slow fragments concurrently during one full app run.
-- `st.cache_data(ttl=..., refresh_mode="background")` (1.61+) only returns the expired cached value while it recomputes.
-
-Neither lets the user start a scan and walk away; use section 4.
+- `st.cache_data(ttl=..., refresh_mode="background")` (1.61+) only returns the expired cached value while it recomputes. Neither lets the user start a scan and walk away; use section 4.
 
 ## 6. PANTHER specifics
 
@@ -193,8 +190,7 @@ from streamlit.testing.v1 import AppTest
 def test_scan_job_finishes():
     at = AppTest.from_file("app.py", default_timeout=10).run()
     at.button[0].click().run()
-    time.sleep(1.0)            # let the worker finish
-    at.run()
+    time.sleep(1.0); at.run()  # let the worker finish, then rerender
     assert not at.exception
     assert any(": done," in m.value for m in at.markdown)
 ```

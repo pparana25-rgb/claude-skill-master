@@ -1,0 +1,20 @@
+{
+  "skill_name": "streamlit-threads-migrate",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "When I click 'Run scan' in PANTHER the whole Streamlit page freezes for 3 minutes while it pulls 200 tickers from yfinance. I tried threading.Thread and writing results to st.session_state from the thread, but nothing shows up and the console says 'missing ScriptRunContext'. How do I fix this properly?",
+      "expected_output": "Explains that st.session_state in a thread without a script context writes to a process-global mock state (hence the warning and missing data) and advises against add_script_run_ctx for long-lived threads; creates one executor inside @st.cache_resource (ThreadPoolExecutor, max_workers=1 or a lock for yfinance because of the shared session and Yahoo rate limit); submits a worker with an immutable parameter snapshot that imports no streamlit and returns its result via the future; polls with @st.fragment(run_every='2s' only while a job is active) and calls st.rerun() when the last job finishes; shows errors from future.exception() and elapsed time; persists finished scans to disk keyed by params, git version and data snapshot since session_state is lost on refresh; verifies with AppTest and a grep that worker modules contain no st."
+    },
+    {
+      "id": 2,
+      "prompt": "I upgraded Streamlit on my laptop and PANTHER now crashes with AttributeError: module 'streamlit' has no attribute 'experimental_get_query_params'. The code also uses st.cache(allow_output_mutation=True) for a yfinance session, st.experimental_rerun and use_container_width=True on dataframes. Migrate it.",
+      "expected_output": "Checks the installed Streamlit (and Python 3.11+ for 1.66+) version first and does not upgrade further without asking; maps experimental_get/set_query_params to st.query_params and warns that st.query_params[k] returns the last value as a str (use get_all for lists, fix params[k][0]); maps st.cache with allow_output_mutation to st.cache_resource (shared object, lock if mutated) and data caches to st.cache_data (copies, picklable); experimental_rerun to st.rerun; use_container_width=True to width='stretch'; gives an rg command to find all remaining uses and says to run the app headless and read the console for remaining deprecation warnings; suggests AppTest for migrated pages."
+    },
+    {
+      "id": 3,
+      "prompt": "On my Windows laptop `streamlit run panther/app.py` just prints 'Port 8501 is not available' and quits. It used to open on 8502 when that happened. What's going on?",
+      "expected_output": "Explains that Streamlit only tries the next port when server.port is unset, and exits with that message when the port is set via --server.port, STREAMLIT_SERVER_PORT or .streamlit/config.toml; finds the owner with Get-NetTCPConnection -LocalPort 8501 -State Listen (OwningProcess) or netstat -ano | findstr :8501, then Get-Process -Id; stops an orphaned streamlit/python process only after asking; if no process owns the port, checks Windows reserved ranges with netsh interface ipv4 show excludedportrange protocol=tcp; does not suggest lsof."
+    }
+  ]
+}

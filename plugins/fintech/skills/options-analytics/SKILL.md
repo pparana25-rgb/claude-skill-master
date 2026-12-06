@@ -9,10 +9,10 @@ Write options pricing and volatility code that states its conventions, fails lou
 
 ## 1. Conventions (no silent defaults)
 
-- **T** in years (365-day, ACT/365) from the as-of instant to the settlement time on expiry, with the intraday fraction so 0DTE works. Equity, ETF and PM-settled index options: 16:00 ET. Standard monthly SPX/NDX/RUT options are AM-settled (opening print): end T at the open, not 16:00. Make `asof` timezone-aware; on Windows `zoneinfo` needs `pip install tzdata`.
+- **T** in years (365-day, ACT/365) from the as-of instant to the settlement time on expiry, with the intraday fraction so 0DTE works. Equity, ETF and PM-settled index options: 16:00 ET. Standard monthly SPX/NDX/RUT options and VIX options are AM-settled (opening prints): end T at the open, not 16:00. Make `asof` timezone-aware; on Windows `zoneinfo` needs `pip install tzdata`.
 - **r** continuous: `^IRX` close / 100. ^IRX is a 13-week T-bill discount-basis yield, so this is an approximation: store the value and its date with the data and label it as such.
 - **q** continuous dividend yield, or (American equity) discrete cash dividends handled as escrowed dividends. Never both.
-- **Greek units** (per share): delta per $1, gamma per $1, vega per 1 vol point, theta per calendar day, rho per 1% rate. Position Greeks multiply by contracts × 100 (check `contractSize == "REGULAR"`; adjusted contracts differ).
+- **Greek units** (per share): delta per $1, gamma per $1, vega per 1 vol point, theta per calendar day, rho per 1% rate. Position Greeks multiply by contracts × 100 for standard contracts; adjusted contracts (after splits or mergers) have non-standard deliverables.
 - A missing input (no rate, no IV, no spot) raises. Never fall back to 30% IV or a 5% rate.
 
 ## 2. Pricing core (pure functions, no I/O)
@@ -113,7 +113,7 @@ Count reason codes per scan and show them; a chain where most strikes fail usual
 ## 4. yfinance chain hygiene
 
 - `Ticker(sym).options` is a tuple of `YYYY-MM-DD` strings. `option_chain(date)` returns a namedtuple `(calls, puts, underlying)`: two DataFrames with `contractSymbol, lastTradeDate (UTC), strike, lastPrice, bid, ask, change, percentChange, volume, openInterest, impliedVolatility, inTheMoney, contractSize, currency`, and `underlying`, the raw quote dict. Take spot from that dict (print its keys once; `regularMarketPrice` is the usual field) instead of calling `.info` in a loop. An unknown date raises `ValueError`; an empty result gives `None` frames.
-- HTTP 429 raises `yfinance.exceptions.YFRateLimitError`: back off exponentially and cache. Treat quotes as delayed (commonly ~15 min; Yahoo states no guarantee) and record the fetch time as `asof`.
+- HTTP 429 raises `yfinance.exceptions.YFRateLimitError`: back off exponentially and cache. Treat quotes as delayed by an unknown amount and record the fetch time as `asof`.
 - Fetch in a thin I/O layer; keep everything in sections 2-6 pure so Streamlit background threads and `st.cache_data` can call it. Unit tests use saved chain fixtures (parquet of the frames + the quote dict as JSON) and never touch the network.
 
 ```python
@@ -125,7 +125,8 @@ def fetch_chain(sym, expiry, tries=5):
         try:
             return yf.Ticker(sym).option_chain(expiry)
         except YFRateLimitError:
-            _time.sleep(2 ** n * 5)
+            if n < tries - 1:
+                _time.sleep(2 ** n * 5)
     raise RuntimeError(f"rate-limited {tries}x on {sym} {expiry}")
 
 def clean_chain(df, asof, max_rel_spread=0.25, min_oi=10, min_vol=0, max_stale="2D"):
@@ -135,9 +136,13 @@ def clean_chain(df, asof, max_rel_spread=0.25, min_oi=10, min_vol=0, max_stale="
     d = d[(d.openInterest.fillna(0) >= min_oi) & (d.volume.fillna(0) >= min_vol)]
     return d[pd.Timestamp(asof) - d.lastTradeDate <= pd.Timedelta(max_stale)]
 
-def add_iv(d, S, T, r, q, call):
-    out = [implied_vol(m, S, k, T, r, q, call, bid=b, ask=a)
-           for m, k, b, a in zip(d["mid"], d["strike"], d["bid"], d["ask"])]
+def add_iv(d, S, T, r, q, call, american=False, steps=200):
+    def iv(m, k, b, a):   # American equity/ETF: invert the CRR tree, not BSM
+        if not american:
+            return implied_vol(m, S, k, T, r, q, call, bid=b, ask=a)
+        return implied_vol(m, S, k, T, r, q, call, bid=b, ask=a, american=True, lo=0.01,
+                           pricer=lambda v: crr(S, k, T, r, v, call, q=q, steps=steps))
+    out = [iv(m, k, b, a) for m, k, b, a in zip(d["mid"], d["strike"], d["bid"], d["ask"])]
     d = d.assign(iv=[o[0] for o in out], iv_reason=[o[1] for o in out])
     ok = d.iv.notna()
     d.loc[ok, "delta"] = bsm(S, d.strike[ok], T, r, q, d.iv[ok], call)["delta"]
@@ -147,7 +152,7 @@ def add_iv(d, S, T, r, q, call):
 
 ## 5. IV rank and percentile
 
-yfinance has no IV history. Each session, store a 30-day constant-maturity ATM IV in PANTHER's own store, with the snapshot id. Interpolate total variance `σ²T` linearly in T between the two bracketing expiries; never extrapolate. IVR = (IV − min)/(max − min); IVP = share of the prior 252 sessions with IV below today's. Report window and sample size; refuse below a minimum. For indices, ^VIX (SPX), ^VXN (NDX) or ^RVX (RUT) history can stand in, labelled as such. Never substitute realised vol without labelling it.
+yfinance has no IV history. Each session, store a 30-day constant-maturity ATM IV in PANTHER's own store, with the snapshot id. Interpolate total variance `σ²T` linearly in T between the two bracketing expiries; never extrapolate. IVR = (IV − min)/(max − min) over the prior sessions (so it leaves [0, 1] when today sets a new extreme); IVP = share of the prior 252 sessions with IV below today's. Report window and sample size; refuse below a minimum. For indices, ^VIX (SPX), ^VXN (NDX) or ^RVX (RUT) history can stand in, labelled as such. Never substitute realised vol without labelling it.
 
 ```python
 def constant_maturity(term, days=30):
