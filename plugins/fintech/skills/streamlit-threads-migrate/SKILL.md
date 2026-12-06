@@ -14,7 +14,7 @@ Threads, API migration and ports only. Everything else about Streamlit (layout, 
 
 ## 2. Migration map
 
-In 1.68 every name below is gone; `st.<old>` raises `AttributeError` whose message names the replacement.
+In 1.68 every `st.*` name below is gone; `st.<old>` raises `AttributeError` whose message names the replacement.
 
 | Old | New |
 |---|---|
@@ -27,7 +27,7 @@ In 1.68 every name below is gone; `st.<old>` raises `AttributeError` whose messa
 | `st.beta_columns`, `beta_container`, `beta_expander`, `beta_secrets`, `beta_set_page_config`, `beta_color_picker` | the unprefixed name |
 | `st.bokeh_chart` | the `streamlit-bokeh` component |
 | `use_container_width=True` | `width="stretch"` |
-| `use_container_width=False` | `width="content"` (for `st.dataframe`, delete it and keep any integer `width`) |
+| `use_container_width=False` | `width="content"`; if an integer `width` is also passed, just delete it (`st.map`, `st.pydeck_chart`: pass an integer `width`) |
 
 `use_container_width` still works in 1.68 but is deprecated. Find every use at once, then run the app headless (section 7) and read the console for what remains:
 
@@ -169,7 +169,7 @@ def load_result(params: dict, data_snapshot: str, root=Path("results")) -> pd.Da
     return pd.read_parquet(f) if f.exists() else None
 ```
 
-  A `-dirty` code version means uncommitted code: refuse to record a pre-registered test from it. Check `load_result` before submitting a job.
+  A `-dirty` code version means uncommitted changes to tracked files (untracked files do not set it: check `git status --porcelain` for new, unadded source files): refuse to record a pre-registered test from it. Check `load_result` before submitting a job.
 - Mark a job stale only from a missed heartbeat (the worker touching a file or timestamp it owns). Without a heartbeat, a long walk-forward is just long: never mark it stale or resubmit it on elapsed time.
 
 ## 7. Port 8501 on Windows

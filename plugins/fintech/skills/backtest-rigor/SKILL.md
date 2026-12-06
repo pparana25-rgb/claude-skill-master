@@ -22,7 +22,7 @@ dates:          IS start/end, walk-forward train/test/purge lengths, OOS start/e
 costs:          fill rule (step 2), commissions, borrow
 ```
 
-Freeze it: commit the file alone as its first commit, then `git tag -a prereg/<slug> -m "freeze"` and push the tag. If the repo has the `preregistering-analysis` skill, use its `prereg.sh freeze <file> <data...>` instead. Hash inputs with `hashlib.sha256(Path(f).read_bytes()).hexdigest()`. Any change after the tag makes the run exploratory: say so in the report. The OOS period is consumed once; after looking at it, it is in-sample.
+Freeze it: commit the file alone, as the file's first commit, then `git tag -a prereg/<slug> -m "freeze"` and push the tag. If the repo has the `preregistering-analysis` skill, use its `prereg.sh freeze <prereg-file> [data-file ...]` instead. Hash inputs with `hashlib.sha256(Path(f).read_bytes()).hexdigest()`. Any change after the tag makes the run exploratory: say so in the report. The OOS period is consumed once; after looking at it, it is in-sample.
 
 ## 2. Look-ahead on this stack
 
@@ -50,7 +50,7 @@ def test_future_corruption(signal=my_signal):   # garbage after c changes nothin
     assert signal(bad).iloc[:c].equals(signal(b).iloc[:c])
 ```
 
-A centered rolling window, a full-sample z-score or a `bfill` fails both.
+A centered rolling window or a full-sample z-score fails both. A `bfill` fails only if it fills across a cut point: one that fills only the warm-up NaNs passes both yet still leaks, so search signal code for `bfill` too.
 
 ## 3. Survivorship and universe
 
@@ -75,7 +75,7 @@ def walk_forward(n, train, test, h, anchored=False):
 
 ## 5. Overlapping returns
 
-Never t-test per-trade returns of trades that overlap in time (30-DTE trades opened daily share ~20 trading days of path: a naive t-stat of 5.8 on pure noise falls to about 1.5 with HAC in a test of this code). Use one of:
+Never t-test per-trade returns of trades that overlap in time (30-DTE trades opened daily share ~20 trading days of path: a naive t-stat of 5.8 on pure noise falls to about 1.5 with HAC in a test of this code; even HAC with h = 21 and 1,200 trades rejects about 11% of pure-noise runs at the 5% level, so treat a HAC t near 2 as weak). Use one of:
 
 - Daily book P&L (mark all open positions daily), then the usual statistics on daily returns.
 - Non-overlapping subsamples (every h-th entry), reporting each offset.
@@ -125,7 +125,7 @@ step = StepM(-bench_ret, -strat_rets, size=0.05, block_size=h, reps=2000, seed=0
 step.superior_models   # strategies that survive the stepwise test
 ```
 
-  "upper" never recenters, as in White's Reality Check; `SPA(..., studentize=False)` with it is closest to White's original unstudentized statistic. `strat_rets` is T x k (DataFrame keeps names), aligned daily, no NaN.
+  "upper" treats every model as if its true mean equals the benchmark's, as White's Reality Check does; `SPA(..., studentize=False)` with it is closest to White's original unstudentized statistic. `strat_rets` is T x k (DataFrame keeps names), aligned daily, no NaN.
 - Many tickers or many hypotheses: Benjamini-Hochberg with `scipy.stats.false_discovery_control(pvals, method="bh")`, which returns adjusted p-values.
 - Choosing among a parameter grid: probability of backtest overfitting via CSCV (Bailey, Borwein, Lopez de Prado, Zhu). PBO above about 0.5 means the in-sample winner is no better than a random grid point out of sample.
 
@@ -145,7 +145,7 @@ def pbo_cscv(M, S=16):   # M: T x N per-period returns, one column per config; S
 
 Report, in this order:
 
-- Raw Sharpe and deflated Sharpe, each with its SE. For returns close to i.i.d. normal, the SE of a Sharpe annualised from daily returns is about `sqrt(1/years)` (from `sqrt((1 + SR_d**2 / 2) / T)` per day, scaled by sqrt(252)). Do not plug the annualised Sharpe into `sqrt((1 + S**2/2) / years)`: that overstates the SE. Five years gives SE about 0.45, so a Sharpe of 0.8 is weak evidence on its own.
+- Raw Sharpe with its SE, and the deflated Sharpe (a probability, compared with the rule's threshold). For returns close to i.i.d. normal, the SE of a Sharpe annualised from daily returns is about `sqrt(1/years)` (from `sqrt((1 + SR_d**2 / 2) / T)` per day, scaled by sqrt(252)). Do not plug the annualised Sharpe into `sqrt((1 + S**2/2) / years)`: that overstates the SE. Five years gives SE about 0.45, so a Sharpe of 0.8 is weak evidence on its own.
 - Trial count N, effective N, HAC t-stat, SPA consistent p, PBO if a grid was searched.
 - Cost break-even: the per-trade cost (or spread fraction f) at which the edge reaches zero.
 - Every walk-forward fold and the OOS result, and the verdict against the frozen decision rule: pass, fail, or exploratory (rule changed after the tag).

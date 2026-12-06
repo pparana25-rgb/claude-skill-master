@@ -12,7 +12,7 @@ Rules for PANTHER's market-data layer on yfinance. Facts below were checked agai
 - `Ticker.history()` re-raises `YFRateLimitError` (other errors are logged and give an empty frame). `yf.download()` catches every per-ticker exception, logs it, and returns that ticker as all-NaN columns (an empty frame for a single ticker). So in a batch a 429 looks exactly like "no data".
 - Treat empty or all-NaN as `unknown`: never "not found", never "delisted", never cached.
 - `yf.config.network.retries` (default 0; sleeps 1, 2, 4 s) retries only timeouts and connection errors, never a 429. On a 429 stop all Yahoo traffic for minutes (15 is a sane default), not seconds.
-- `option_chain(date)` raises `ValueError` for a date not in `Ticker.options`: a bug in the caller, never retry it.
+- `option_chain(date)` raises `ValueError` for a date not in `Ticker.options`. If `Ticker.options` is empty, Yahoo returned nothing (`unknown`); otherwise it is a caller bug: never retry it.
 - Share one limiter across the Streamlit script thread and every background thread. Define it in an imported module (Streamlit re-executes the main script on each rerun; imported modules persist).
 
 ```python
@@ -28,14 +28,15 @@ class YahooGate:
         self._lock = threading.Lock()
         self._next = self._blocked_until = 0.0
         self.min_interval, self.cooldown = min_interval, cooldown
-    def acquire(self):
+    def acquire(self) -> bool:
         with self._lock:
             now = time.monotonic()
             if now < self._blocked_until:
-                raise YFRateLimitError()            # fail fast while cooling down
+                return False                        # cooling down: fail fast, don't extend it
             slot = max(now, self._next)
             self._next = slot + self.min_interval
         time.sleep(slot - now)
+        return True
     def trip(self):
         with self._lock:
             self._blocked_until = time.monotonic() + self.cooldown
@@ -49,8 +50,9 @@ class Fetch:
     reason: str = ""
 
 def history(sym, **kw) -> Fetch:
+    if not GATE.acquire():
+        return Fetch("unknown", reason="cooling_down")
     try:
-        GATE.acquire()
         df = yf.Ticker(sym).history(**kw)
     except YFRateLimitError:
         GATE.trip()
@@ -58,7 +60,8 @@ def history(sym, **kw) -> Fetch:
     return Fetch("ok", df) if not df.empty else Fetch("unknown", reason="empty")
 
 def download(syms, **kw) -> dict[str, Fetch]:
-    GATE.acquire()                   # one slot per batch: keep batches small
+    if not GATE.acquire():           # one slot per batch: keep batches small
+        return {s: Fetch("unknown", reason="cooling_down") for s in syms}
     df = yf.download(syms, group_by="ticker", progress=False, threads=4, **kw)
     out = {}
     for s in syms:
@@ -69,13 +72,12 @@ def download(syms, **kw) -> dict[str, Fetch]:
         GATE.trip()                  # whole batch empty: assume a 429
     return out
 ```
-
 Prefer `history()` per ticker in scans: it is the only path that tells a 429 apart from missing data.
 
 ## 2. Caching is PANTHER's job
 
 - yfinance's disk cache (`py-yfinance` under `platformdirs.user_cache_dir()`: `%LOCALAPPDATA%\py-yfinance` on Windows, `~/.cache/py-yfinance` on Linux) holds only time zones, cookies and ISIN lookups, never prices. Move it with `yf.set_tz_cache_location(path)` before the first fetch (it moves all three).
-- In-process, yfinance memoizes chart requests in an LRU of 64 entries (shared process-wide; `YfData` is a singleton) whenever an explicit `end` is 30+ minutes in the past. A long-running Streamlit process then keeps returning the first answer for identical requests, missing Yahoo's later re-adjustments. Clear it with `yfinance.data.YfData.cache_get.cache_clear()` when you refresh.
+- In-process, yfinance memoizes chart requests in an LRU of 64 entries (shared process-wide; `YfData` is a singleton) whenever the request's `end` is 30+ minutes in the past (and always for its one-day time-zone probe). A long-running Streamlit process then keeps returning the first answer for identical requests, missing Yahoo's later re-adjustments. Clear it with `yfinance.data.YfData.cache_get.cache_clear()` when you refresh.
 - Disk-cache prices yourself, keyed by ticker, interval, start, end, auto_adjust, repair and `yf.__version__`; store those flags in the dataset's metadata.
 - Treat closed daily sessions as immutable until `Ticker.actions` (or the `Dividends`/`Stock Splits` columns of a fresh fetch) shows a new event; then refetch the whole series, since every earlier adjusted price changes.
 - Option chains: TTL of minutes while XNYS is open; a snapshot taken while closed is valid until the next open.
@@ -87,7 +89,7 @@ Prefer `history()` per ticker in scans: it is the only path that tells a 429 apa
 
 ```python
 def as_traded(px: pd.Series, splits: pd.Series) -> pd.Series:
-    """Undo split adjustment; splits = history()['Stock Splits']."""
+    """px: Close from history(auto_adjust=False); splits: Ticker.splits (all dates: later splits adjust px too)."""
     factor = pd.Series(1.0, index=px.index)
     for ex_day, ratio in splits[splits > 0].items():
         factor[px.index < ex_day.normalize()] *= ratio
@@ -114,7 +116,7 @@ import exchange_calendars as xc
 from scipy.optimize import brentq
 from scipy.stats import norm
 
-XNYS = xc.get_calendar("XNYS", start="2000-01-01")   # default window starts only ~20 years back
+XNYS = xc.get_calendar("XNYS", start="2000-01-01", end=pd.Timestamp.today().normalize() + pd.DateOffset(years=4))  # default -20y..+1y misses LEAPS
 YEAR_S = 365.0 * 24 * 3600
 
 def years_to_expiry(now_utc: pd.Timestamp, expiry: str, floor_s=60.0) -> float:
@@ -150,7 +152,7 @@ def clean_chain(df, spot, call, snap_utc):
 ## 5. Calendars and time zones
 
 - Use exchange_calendars `XNYS`: `sessions_in_range`, `sessions_distance` (counts both ends), `early_closes` (13:00 ET half days, e.g. 2025-11-28), `is_open_on_minute`, `session_close`. Holidays are `regular_holidays` plus `adhoc_holidays` (2025-01-09, the Carter day of mourning, is ad hoc); `is_session` already covers both.
-- Trading-day DTE, 0 on expiry day (0DTE):
+- Trading-day DTE, 0 on expiry day (0DTE); a weekend or holiday counts as the next session:
 
 ```python
 def trading_dte(today, expiry) -> int:
@@ -163,12 +165,11 @@ def trading_dte(today, expiry) -> int:
 
 ## 6. Threads and versions
 
-- `download()` thread-safety fix: 1.2.1/1.2.2 (#2718); reentrant (no shared module globals): 1.4.0; `threads=N` honoured as a cap: 1.8.0. `threads=True` means one thread per CPU core.
-- `YfData` is a process-wide singleton (one session and cookie for all threads), so the limiter, not thread count, is what protects you.
+- `download()` thread-safety fix: 1.2.1/1.2.2 (#2718); reentrant (no shared module globals): 1.4.0; `threads=N` honoured as a cap: 1.8.0. `threads=True` means min(tickers, CPU cores) threads. `YfData` is a process-wide singleton (one session and cookie for all threads), so the limiter, not thread count, is what protects you.
 
 ## 7. Tests (pre-registered, offline)
 
-Record real Yahoo JSON once (from a machine that can reach it), commit it under `tests/fixtures/`, and replay it by patching `YfData.get`; hand-written JSON tends to miss meta keys yfinance needs (e.g. `validRanges`). Cloud sessions may block `query1`/`query2.finance.yahoo.com`, `fc.yahoo.com`, `guce.yahoo.com` and `consent.yahoo.com`, the hosts yfinance calls.
+Record real Yahoo JSON once (from a machine that can reach it), commit it under `tests/fixtures/`, and replay it by patching `YfData.get`; hand-written JSON tends to miss meta keys yfinance needs (e.g. `validRanges`). Cloud sessions may block `query1`/`query2.finance.yahoo.com`, `fc.yahoo.com`, `guce.yahoo.com` and `consent.yahoo.com`, the hosts its chart, options and cookie/crumb requests use.
 
 ```python
 # conftest.py
@@ -185,6 +186,7 @@ class _Resp:
 def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(socket.socket, "connect", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("network in test")))
     yf.set_tz_cache_location(str(tmp_path)); yfd.YfData.cache_get.cache_clear()
+    monkeypatch.setattr(yfd.YfData, "_make_request", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("network in test")))  # curl_cffi skips the socket patch
 
 @pytest.fixture
 def yahoo(monkeypatch):
@@ -199,4 +201,4 @@ def yahoo(monkeypatch):
     return routes
 ```
 
-Write each case with its expected outcome before running it: a weekend chain with zero quotes (`market_closed`, no IV); a 429 in single (`unknown`, gate tripped) and batch fetches (`route["/chart/X"] = 429` next to a good ticker); a split day (as-traded vs adjusted differ by the ratio before the ex-date only); a DST switch (2025-03-07 vs 2025-03-10 closes) and an early close (T on 2025-11-28 runs to 18:00 UTC); a holiday-shifted expiry; 0DTE (DTE 0, T floored, never negative).
+Write each case with its expected outcome before running it: a weekend chain with zero quotes (`market_closed`, no IV); a 429 in single (`unknown`, gate tripped) and batch fetches (`yahoo["/chart/X"] = 429` next to a good ticker); a split day (as-traded vs adjusted differ by the ratio before the ex-date only); a DST switch (2025-03-07 vs 2025-03-10 closes) and an early close (T on 2025-11-28 runs to 18:00 UTC); a holiday-shifted expiry; 0DTE (DTE 0, T floored, never negative).
