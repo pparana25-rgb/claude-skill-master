@@ -1,0 +1,20 @@
+{
+  "skill_name": "yfinance-data-layer",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "My PANTHER scan runs yf.download on 300 tickers from a background thread while the Streamlit page also fetches quotes. Lately about a third of the tickers come back with all-NaN columns and my code marks them as delisted and caches that. Fix the fetch layer.",
+      "expected_output": "Explains that yf.download catches per-ticker errors (including YFRateLimitError) and returns all-NaN/empty columns, so empty must be treated as 'unknown', never 'delisted' and never cached; Ticker.history re-raises YFRateLimitError. Proposes one process-wide limiter shared by the Streamlit thread and the workers, defined in an imported module, with a cool-down of minutes after a 429; notes yf.config.network.retries does not retry 429s; suggests small batches or per-ticker history() so 429s are detectable; gives runnable code."
+    },
+    {
+      "id": 2,
+      "prompt": "In my walk-forward backtest I pull yfinance daily history with auto_adjust=True and match it to option chains I saved last year. After NVDA's split the strikes don't line up and returns look too good. What is wrong and how should I store prices?",
+      "expected_output": "Says Close is split-adjusted even with auto_adjust=False, Adj Close/auto_adjust also back-adjusts dividends, so adjusted series leak future splits/dividends into walk-forward tests; stored chain strikes are as-traded and must not be joined with re-downloaded adjusted history. Shows how to rebuild as-traded prices from the Stock Splits column (cumulative factor before the ex-date). Recommends storing auto_adjust/repair flags and yfinance version with each dataset, a PANTHER-owned disk cache keyed by those, refetching after new actions, and mentions end is exclusive and the 64-entry in-process LRU."
+    },
+    {
+      "id": 3,
+      "prompt": "Write pytest tests for my options DTE and IV code: Saturday snapshots show bid=0 ask=0 and impliedVolatility 0.00001, and I need trading-day DTE that handles Good Friday, half days and 0DTE. Tests must not hit the network because cloud sessions block Yahoo.",
+      "expected_output": "Uses exchange_calendars XNYS (sessions_distance, session_close, early_closes, is_open_on_minute, regular plus adhoc holidays such as 2025-01-09) for trading-day DTE and T to the expiry-day close floored above 0; takes expiries from Ticker.options rather than computed third Fridays; labels closed-market one-sided quotes 'market_closed' and treats Yahoo IV as invalid when either side is 0; recomputes IV only from two-sided mids above intrinsic. Tests replay recorded Yahoo JSON by patching yfinance.data.YfData.get, block sockets, and cover a weekend chain, 429 single and batch, a split day, DST and early close, a holiday-shifted expiry and 0DTE."
+    }
+  ]
+}
