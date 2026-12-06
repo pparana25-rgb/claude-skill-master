@@ -69,12 +69,14 @@ Inside the state dir you write freely: `profile.md`, `audits/`, and the ledgers 
 
 ```
 # skill-master profile
-## Workload            (confirmed | inferred YYYY-MM-DD) stack, domains, active repos
-## Standing decisions  plugin → keep | watch | project-off:<repos> | remove | replace-with:<x> — [proposed] date — reason
+## Workload            (confirmed | inferred YYYY-MM-DD) groups (a domain kept together: active | archived), stack, repos
+## Standing decisions  plugin → keep | watch | project-off:<repos> | project-on:<repos> | remove | replace-with:<x> — [proposed] date — reason
 ## Route-around        skill → use instead — reason — [proposed] date
 ## Watchlist           skill/plugin → what to check at the next audit
 ## Preferences         how the user wants curation done
 ```
+
+`project-on:<repos>` is for a plugin that serves only an archived or occasional group: off at user scope, on in that group's repos through their `.claude/settings.json` (`enabledPlugins`), which the user edits. Keep a group's plugins and own skills together, apart from other groups'.
 
 Create it if missing, but only in feedback, audit and author modes; route and discover only read it. Mark anything you inferred as inferred and any decision the user has not confirmed as proposed; only the user can confirm them.
 
