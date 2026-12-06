@@ -19,6 +19,16 @@ With dozens of plugins installed, Claude Code cannot fit every skill description
 
 No hooks, no MCP servers, no dependencies beyond the Python standard library.
 
+## Other plugins in this marketplace
+
+One plugin per workload group, so a group's skills stay together and can be turned on or off as one (see `registry/profile.md`):
+
+| plugin | skills | use |
+|---|---|---|
+| `fintech` | `options-analytics`, `yfinance-data-layer`, `streamlit-threads-migrate`, `backtest-rigor` | options pricing and volatility math, the yfinance data layer, Streamlit background jobs and migrations, backtest rigor (pre-registration, look-ahead, data snooping) |
+
+Install it like skill-master: add `fintech` from the same marketplace on claude.ai, or run `claude plugin install fintech@claude-skill-master`. Each skill has only `name` and `description` in its frontmatter, so a single SKILL.md can also be uploaded to claude.ai on its own. A `games` plugin follows when game work resumes.
+
 ## Requirements
 
 - Python 3.8+; on Windows the launcher finds python or py -3 (it tries python3, then python, then py -3).

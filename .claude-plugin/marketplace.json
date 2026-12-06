@@ -4,7 +4,7 @@
     "name": "pparana25-rgb"
   },
   "metadata": {
-    "description": "Personal marketplace for the skill-master plugin."
+    "description": "Personal marketplace: skill-master, plus one plugin per workload group (fintech; games when game work resumes)."
   },
   "plugins": [
     {
@@ -13,6 +13,13 @@
       "description": "Curates your Claude Code skill set: routes tasks to the right skill, audits installed plugins, vets new skills, collects feedback from agents.",
       "version": "0.1.0",
       "category": "productivity"
+    },
+    {
+      "name": "fintech",
+      "source": "./plugins/fintech",
+      "description": "Fintech group skills: options pricing and volatility math, the yfinance data layer, Streamlit background jobs, and backtest rigor.",
+      "version": "0.1.0",
+      "category": "development"
     }
   ]
 }

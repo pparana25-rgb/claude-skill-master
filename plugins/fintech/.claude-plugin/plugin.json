@@ -1,0 +1,11 @@
+{
+  "name": "fintech",
+  "version": "0.1.0",
+  "description": "Fintech group skills for options research in Python: options pricing and volatility math, the yfinance data layer, Streamlit background jobs, and backtest rigor (pre-registration, look-ahead, data snooping).",
+  "author": {
+    "name": "pparana25-rgb"
+  },
+  "homepage": "https://github.com/pparana25-rgb/claude-skill-master",
+  "repository": "https://github.com/pparana25-rgb/claude-skill-master",
+  "keywords": ["options", "volatility", "yfinance", "backtest", "streamlit", "quant"]
+}

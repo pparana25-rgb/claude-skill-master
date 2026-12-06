@@ -1,7 +1,7 @@
 # Own-skill outlines (2026-12-04)
 
 Outlines for the six workload gaps that no vetted third-party skill covers (see `audits/2026-12-04.md`, "Candidates for the gaps").
-Written by the discover pass after it rejected or trialled the candidates. Nothing here is written as a skill yet: say which ones you want, and skill-master authors them (`author:` mode).
+Written by the discover pass after it rejected or trialled the candidates. Status 2026-12-06: options-analytics, yfinance-data-layer, streamlit-threads-migrate and backtest-rigor are written, in the `fintech` plugin (plugins/fintech/skills/). python-release and windows-help are not written yet.
 
 Where they would live: a small plugin in this repo (reaches the laptop and claude.ai) or the PANTHER repo's `.claude/skills/` (reaches every session in that repo, cloud included). Skills under `~/.claude/skills` on the laptop do not reach cloud sessions.
 
