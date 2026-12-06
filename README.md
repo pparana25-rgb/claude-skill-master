@@ -98,72 +98,87 @@ Everything it reads is treated as data: its output starts with a notice saying s
 
 ## Redaction
 
-Text quoted from installed files (descriptions, hook commands, `.mcp.json` arguments) and the note, task and agent of a feedback line pass through one redactor before they are printed or stored. It is a backstop for the usual ways a secret gets written down, not a guarantee: keep secrets out of notes. Redacting text twice gives the same result as redacting it once.
+Text quoted from installed files (descriptions, section headings, hook commands, `.mcp.json` arguments, the settings lines `project-disable` shows) and the note, task and agent of a feedback line pass through one redactor before they are printed or stored. It is a backstop for the usual ways a secret gets written down, not a guarantee: keep secrets out of notes. Redacting text twice gives the same result as redacting it once, and a long text is never cut inside a secret before it is redacted.
 
 Replaced by `[redacted]`:
 
-- Tokens with a known prefix (GitHub, GitLab, AWS, Slack, Stripe, Google, npm, PyPI and the like), JWTs, private keys (with the rest of the text), e-mail addresses, phone numbers in international form and, except in descriptions, long opaque strings (32 or more characters that mix letters and digits).
-- In a URL, the password (`scheme://user:password@host`) and a `key=`, `sig=` or `signature=` parameter.
-- An Authorization header's credential, wherever the header is set: a header line, a JSON or dict entry, a call such as `setRequestHeader('Authorization', '...')`, a subscript, a JS template literal. After a scheme word such as Bearer, Basic, Token or Bot the credential is what follows, quoted on its own or joined on (`"Bearer " + "..."`). Also `bearer` followed by 16 or more token characters anywhere, and the password of a name:password literal that code base64-encodes (`btoa('admin:...')`, `b64encode(b'admin:...')`).
-- key=value secrets: a key that ends in `password`, `passwd`, `passphrase`, `secret`, `token`, `api_key`, `access_key`, `account_key`, `auth`, `credentials`, _PASS or _PWD, with `:`, `=`, `:=`, `?=`, `+=` or `=>` before the value; after a subscript (`config['password'] = '...'`); in a typed assignment (`db_password: SecretStr = "..."`: a usual string type stays, any other word before the ` = ` goes with the value, since it may be the secret); a quoted `pass=` form field; PowerShell's `-Password:value`; a Kubernetes env name/value pair; the default of an environment lookup and a setter's value (`os.getenv("DB_PASSWORD", "...")`, `process.env.TOKEN ?? "..."`, `define('DB_PASSWORD', '...')`).
-- The value after a flag named for a password, token or key (--password, --api-key, -token, --accessToken, -ClientSecret, keytool's -storepass, redis' --requirepass, openssl's -passin pass:...): after a space or `=`, in a quoted argument list, and in a YAML sequence or flow sequence ([--password, x]).
-- The password in a name:password after `-u`, `-U`, --user or --proxy-user, also when only the password is quoted, after a `%VAR%` or `${VAR:-x}` name, inside a `${VAR:-name:password}` default, and when it repeats the name.
-- `aws configure set` secrets, `ngrok authtoken <value>`, and PowerShell `ConvertTo-SecureString` literals (in any argument order, over a backtick line continuation, or piped in from a quoted literal, also inside a quoted `-Command`).
-- How much of a value goes: a quoted value whole, spaces and all, past a quote escaped inside it (`\"`, `` `" ``, `""`, `''`, `'\''`), after a string prefix (`b'...'`, `f"..."`, `@"..."`) and in bash's `$'...'`; an unquoted one, of four or more characters, up to the next space, quote, comma, semicolon or `&`.
-- A command substitution that prints, hashes or decodes a literal where a secret is expected (`$(echo pw | base64 -d)`, `` `echo pw` ``, `$(openssl passwd pw)`, `$(perl -e 'print "pw"')`), one with another substitution inside it, and a literal that code decodes (`base64.b64decode("...")`, `atob('...')`).
+- Tokens with a known prefix (GitHub, GitLab, AWS, Slack, Stripe, Google, npm, PyPI and the like), JWTs, private keys (with the rest of the text), e-mail addresses, phone numbers in international form and, except in descriptions, long opaque strings: a run of 32 or more letters, digits, `-` or `_` that holds a letter, a digit and 16 characters in a row without `-` or `_` (so a UUID, a hyphenated name, base64 with `/` or `+` in it and dotted values are kept).
+- In a URL, the password (`scheme://user:password@host`, up to the last `@` before the host, and over a `/` when no `@` comes before it) and a `key=`, `sig=` or `signature=` parameter.
+- An Authorization header's credential, wherever the header is set: a header line, a JSON or dict entry, `=>`, a call such as `setRequestHeader('Authorization', '...')`, a subscript, nginx's `proxy_set_header Authorization "..."`, a JS template literal, `HTTP_AUTHORIZATION`, with Markdown emphasis around the name. After a scheme word such as Bearer, Basic, Token or Bot the credential is what follows, quoted on its own or joined on (`"Bearer " + "..."`); after any other word, that word and a credential-looking next one. Also `bearer` followed by 16 or more token characters anywhere, and the password of a name:password literal that code base64-encodes (`btoa('admin:...')`, `b64encode(b'admin:...')`, `Buffer.from('admin:...')`).
+- key=value secrets: a key that ends in `password`, `passwd`, `passphrase`, `secret`, `token`, `api_key`, `access_key`, `account_key`, `auth`, `credentials`, _PASS or _PWD, with `:`, `=`, `:=`, `?=`, `+=` or `=>` before the value; after a subscript (`config['password'] = '...'`); in a typed assignment (`db_password: SecretStr = "..."`: a usual string type stays, any other word before the ` = ` goes with the value, since it may be the secret); after a YAML block scalar or list dash (`password: |`); a quoted `pass=` form field; PowerShell's `-Password:value`; a Kubernetes env name/value pair; with Markdown or a code span around the key (`**Password:** ...`, `` `token`: ... ``), when the value is quoted or has a digit or one of `_~+/=` in it.
+- A literal handed to code named for a secret: the default of an environment lookup (`os.getenv("DB_PASSWORD", "...")`, `process.env.TOKEN ?? "..."`, `|| "..."`, `or "..."`, PHP's `?:`, Ruby's `ENV.fetch("TOKEN") { "..." }`), a setter (`define('DB_PASSWORD', '...')`, `setPassword("...")`, `.password("...")`), `HTTPBasicAuth('admin', '...')` and a tuple after a secret key (`auth=('admin', '...')`).
+- The value after a flag named for a password, token or key (--password, --api-key, -token, --accessToken, -ClientSecret, keytool's -storepass, redis' --requirepass, openssl's -passin pass:...): after a space or `=`, in a quoted argument list, and in a YAML sequence or flow sequence ([--password, x]). A switch (--no-password, --disableAuth, --skip-auth, --ask-vault-pass, -UseDefaultCredentials) takes no value, and the next flag is none.
+- The password in a name:password after `-u` (also at the end of a cluster such as curl's `-su` or `-sSu`), `-U`, --user or --proxy-user, also when only the password is quoted, after a `%VAR%` or `${VAR:-x}` name, inside a `${VAR:-name:password}` default, and when it repeats the name.
+- `aws configure set` secrets, `ngrok authtoken <value>` and `auth token <value>` with a digit in the value, `sshpass`, and PowerShell `ConvertTo-SecureString` literals (in any argument order, over a backtick line continuation, or piped in from a quoted literal, also inside a quoted `-Command`).
+- How much of a value goes: a quoted value whole, spaces and all, past a quote escaped inside it (`\"`, `` `" ``, `""`, `''`, `'\''`), after a string prefix (`b'...'`, `f"..."`, `@"..."`) and in bash's `$'...'`; a call with its quoted arguments and closing parenthesis; an unquoted one, of four or more characters, up to the next space, quote, comma, semicolon or `&` (a parenthesis that closes something opened before the value stays).
+- A command substitution that prints, hashes or decodes a literal where a secret is expected (`$(echo pw | base64 -d)`, `` `echo pw` ``, `$(openssl passwd pw)`, `$(slappasswd -s pw)`, `$(perl -e 'print "pw"')`), one with another substitution inside it, and a literal that code decodes (`base64.b64decode("...")`, `atob('...')`).
+- All of this also where a word written without spaces (Chinese, Japanese) runs straight into the secret.
 
 Kept:
 
-- Placeholders: `<pw>`, `{a,b}`, `{token}`, `{{ db_password }}`, `[token]` and an ALL-CAPS word that names what goes there (`USER:PASS`, `YOUR_API_KEY`, a glued `APIKEY` or `STOREPASS`) as the value of a flag written right after `[` or a backtick, as usage lines and code spans have it, or after an Authorization scheme. Anywhere else, and when it names nothing, an ALL-CAPS word is redacted.
-- A variable or command substitution that names where the secret comes from: `$TOKEN`, `${TOKEN}`, `$env:TOKEN`, `%TOKEN%`, `$(cat f)`, `$(vault kv get ...)`, a substitution that prints variables alone (`$(echo "$PW" | base64)`). A default such as `${TOKEN:-x}` is not one. In single quotes, after a backslash or before a sentence's `.`, `:` or `?`, only `${TOKEN}`, `$(...)`, `$env:TOKEN`, `%TOKEN%` or an ALL-CAPS `$TOKEN` is. In the arguments of a `.mcp.json` server that is not started through a shell, only `${TOKEN}`, which Claude Code expands, and `%TOKEN%`, which `cmd /c` does: any other `$` is a literal there.
-- Code with no literal in it: `password=None`, `"token": null`, `password: str`, `token := os.Getenv("API_TOKEN")`, `'password' => env('DB_PASSWORD')`, and a flag's type as Go prints it (`-token string`).
-- A `-u` value that is no name:password: one number as uid:gid (`-u 1000:1000`), a Windows path (`python -u C:\hooks\x.py`), an IPv6 address that starts with `::`, a date format and, among the own options of docker, podman or nerdctl run, exec or create, or of docker compose run or exec, a user:group whose group repeats the name or is a number (not in the command they run, nor inside an option's quoted value).
-- Authorization in prose (`the Authorization header is set`, `Authorization: Bearer <token>`).
+- Placeholders: `<pw>`, `{a,b}`, `{token}`, `{{ db_password }}`, `[token]` and an ALL-CAPS word that names what goes there (`USER:PASS`, `YOUR_API_KEY`, a glued `APIKEY` or `STOREPASS`) as the value of a flag written right after `[` or a backtick, as usage lines and code spans have it, as a URL's password, or after an Authorization scheme. Anywhere else, and when it names nothing, an ALL-CAPS word is redacted.
+- A variable or command substitution that names where the secret comes from: `$TOKEN`, `${TOKEN}`, `$env:TOKEN`, `%TOKEN%`, `$(cat f)`, `$(vault kv get ...)`, a substitution that prints variables alone (`$(echo "$PW" | base64)`), also as a URL's password, a `key=` parameter or after `pass:`. A default such as `${TOKEN:-x}` is not one. In single quotes, after a backslash or before a sentence's `.`, `:` or `?`, only `${TOKEN}`, `$(...)`, `$env:TOKEN`, `%TOKEN%` or an ALL-CAPS `$TOKEN` is. In the arguments of a `.mcp.json` server that no shell reads, only `${TOKEN}`, which Claude Code expands, and `%TOKEN%`, which `cmd /c` does: any other `$` is a literal there. An argument after a shell, `ssh` or `wsl` is read as shell text.
+- Code with no literal in it: `password=None`, `"token": null`, `password: str`, `token := os.Getenv("API_TOKEN")`, `'password' => env('DB_PASSWORD')`, a lookup by name (`get_secret("db/password")`, `keyring.get_password("system", "user")`, SQL's `secret('scope', 'key')`), and a flag's type as Go prints it (`-token string`).
+- A `-u` value that is no name:password: one number as uid:gid (`-u 1000:1000`), a Windows path (`python -u C:\hooks\x.py`), an IPv6 address that starts with `::`, a date format, `-u` after other letters (`rsync -avzu host:/path`) and, among the own options of docker, podman or nerdctl run, exec or create, or of docker compose run or exec, a user:group whose group repeats the name or is a number (not in the command they run, nor inside an option's quoted value).
+- Authorization in prose (`the Authorization header is set`, `Authorization: Bearer <token>`, a list of header names) and a Markdown label followed by prose (`**Auth**: OAuth U2M`).
 
 Known gaps:
 
-- Not recognised: a one-letter flag such as mysql's `-p`, a Windows `/pass:` switch, a password passed by position (`net use`), a name:password piped into base64 outside a header, a key or a flag (`echo -n admin:pw | base64`) and, in a description, an Authorization Digest `response=` or an AWS SigV4 `Signature=` (elsewhere the long-string rule takes them).
-- Kept though it holds a literal: an unquoted value shorter than four characters; the rest of a value that glues quoted and unquoted parts together, as a shell word can (`abcd"efgh ijkl"`, `"ab cd"'ef gh'`, `-u "admin":"pass word"`); a quoted literal inside `${...}`; a call that is no string wrapper or decoder after a typed assignment, `:=` or `=>` (`password: str = decrypt("...")`); what follows the ninth escaped quote of a quoted value; what follows an escaped quote and a space when a `key=`, a flag, a quote or an operator comes next (as PowerShell and cmd read `"C:\dir\" -Next`, the value ends there).
-- Redacted though it is no secret: an expression after `=` or `:` (`token = settings.token`, `secret_key = os.environ.get('SECRET_KEY')`), prose after an Authorization scheme (`Authorization: Bearer tokens are required`), a substitution with another one inside it even when it only reads (`$(echo $(cat f))`), a `-u a:b` that is no login outside the docker forms above (`sort -u a:b`), a docker `-u user:group` whose group is another name (`-u node:staff`), and a docker `-u user:user` more than 400 characters into the command's options.
+- Not recognised: a one-letter flag such as mysql's `-p`, a Windows `/pass:` switch, a password passed by position (`net use`), a name:password piped into base64 outside a header, a key or a flag (`echo -n admin:pw | base64`), a key word in another language, a Markdown table row (`| password | x |`), fullwidth or typographic separators and quotes, and, in a description, an Authorization Digest `response=` or an AWS SigV4 `Signature=` (elsewhere the long-string rule takes them).
+- Kept though it holds a literal: an unquoted value shorter than four characters; a value of letters alone after a key marked as Markdown or code (`**Password:** hunterpw`) or after the words "auth token"; a call named for the secret alone (`password("...")`, taken for a lookup); the rest of a value that glues quoted and unquoted parts together, as a shell word can (`abcd"efgh ijkl"`, `"ab cd"'ef gh'`, `-u "admin":"pass word"`); a quoted literal inside `${...}`; a call that is no string wrapper or decoder after a typed assignment, `:=` or `=>` (`password: str = decrypt("...")`); what follows the ninth escaped quote of a quoted value; what follows an escaped quote and a space when a `key=`, a flag, a quote or an operator comes next (as PowerShell and cmd read `"C:\dir\" -Next`, the value ends there); a URL password over 128 characters or a `-u` password over 200 is redacted only to there.
+- Redacted though it is no secret: an expression after `=` or `:` (`token = settings.token`, `secret_key = os.environ.get('SECRET_KEY')`), the second word of prose after `Authorization:` (it cannot be told from `Custom <credential>`), prose after an Authorization scheme (`Authorization: Bearer tokens are required`), a placeholder template given as a lookup's default (`process.env.AUTH || "zone-NAME:PASSWORD"`), configparser's `get('Credentials', 'name', None)`, a substitution with another one inside it even when it only reads (`$(echo $(cat f))`), a `-u a:b` that is no login outside the docker forms above (`sort -u a:b`), a docker `-u user:group` whose group is another name (`-u node:staff`), and a docker `-u user:user` more than 400 characters into the command's options.
 
 Examples, each checked against the CLI by `tests/test_prompts.py` (`tests/test_redaction_cases.py` holds the full table of cases):
 
 | text | printed or stored as |
 |---|---|
 | `postgres://app:hunter2pw@db.example/x` | `postgres://app:[redacted]@db.example/x` |
+| `mysql://root:p@ss@localhost/db` | `mysql://root:[redacted]@localhost/db` |
 | `https://api.example/v1?key=abc123def&page=2` | `https://api.example/v1?key=[redacted]&page=2` |
 | `curl -H "Authorization: Bearer abc123def456" https://x` | `curl -H "Authorization: Bearer [redacted]" https://x` |
 | `xhr.setRequestHeader('Authorization', 'Basic YWRtaW46aHVudGVyMg==')` | `xhr.setRequestHeader('Authorization', 'Basic [redacted]')` |
+| `'Authorization' => 'Bearer abc123def456'` | `'Authorization' => 'Bearer [redacted]'` |
 | `btoa('admin:hunter2pw')` | `btoa('admin:[redacted]')` |
 | `DB_PASSWORD=hunter2pw npm start` | `DB_PASSWORD=[redacted] npm start` |
 | `{"client_secret": "hunter2pw", "port": 8080}` | `{"client_secret": [redacted], "port": 8080}` |
 | `db_password: SecretStr = "hunter2pw"` | `db_password: SecretStr = [redacted]` |
 | `password: hunter2 = swordfish1` | `password: [redacted]` |
+| `**Password:** hunter2pw` | `**Password:** [redacted]` |
 | `os.getenv("DB_PASSWORD", "hunter2pw")` | `os.getenv("DB_PASSWORD", [redacted])` |
+| `const token = process.env.TOKEN ?? "hunter2pw";` | `const token = [redacted] ?? [redacted];` |
+| `requests.get(url, auth=('admin', 'hunter2pw'))` | `requests.get(url, auth=[redacted])` |
 | `mytool --password "correct horse battery staple" -v` | `mytool --password [redacted] -v` |
 | `args: [--api-key, hunter2pw, --port, 6380]` | `args: [--api-key, [redacted], --port, 6380]` |
 | `openssl rsa -passin pass:hunter2pw -in key.pem` | `openssl rsa -passin [redacted] -in key.pem` |
 | `curl -u admin:hunter2pw https://x` | `curl -u admin:[redacted] https://x` |
+| `curl -sSu admin:hunter2pw https://x` | `curl -sSu admin:[redacted] https://x` |
 | `curl --user "admin:hunter2 pw" https://x` | `curl --user "admin:[redacted]" https://x` |
 | `ConvertTo-SecureString 'hunter2pw' -AsPlainText -Force` | `ConvertTo-SecureString [redacted] -AsPlainText -Force` |
 | `password="say \"hi\" twice" host=db` | `password=[redacted] host=db` |
 | `mytool --password $(echo aHVudGVyMnB3 \| base64 -d) -v` | `mytool --password [redacted] -v` |
+| `连接串为postgres://app:hunter2pw@db` | `连接串为postgres://app:[redacted]@db` |
 | `mytool --password <pw> --token $TOKEN` | unchanged |
 | `mytool --password "$(cat /run/secrets/pw)"` | unchanged |
+| `git clone https://x-access-token:${GITHUB_TOKEN}@github.com/o/r.git` | unchanged |
 | `def connect(password=None):` | unchanged |
 | `token := os.Getenv("API_TOKEN")` | unchanged |
+| `get_secret("db/password")` | unchanged |
 | `usage: mytool [-u USER:PASS] [--api-key APIKEY]` | unchanged |
+| `Invoke-RestMethod -UseDefaultCredentials -Uri http://x/api` | unchanged |
 | `docker run -u node:node img` | unchanged |
 | `python -u C:\hooks\x.py` | unchanged |
 | `Authorization: Bearer <token>` | unchanged |
+| `**Auth**: OAuth U2M only` | unchanged |
 | `mysql -pS3cretPass db` | unchanged (gap) |
 | `net use Z: \\srv\share S3cretPass /user:bob` | unchanged (gap) |
 | `password=abc` | unchanged (gap) |
+| `**Password:** hunterpw` | unchanged (gap) |
 | `echo -n admin:hunter2pw \| base64` | unchanged (gap) |
 | `password: str = decrypt("aHVudGVyMnB3")` | unchanged (gap) |
 | `--password abcd"efgh ijkl"` | `--password [redacted]"efgh ijkl"` (gap) |
 | `token = settings.token` | `token = [redacted]` (no secret) |
 | `Authorization: Bearer tokens are required` | `Authorization: Bearer [redacted] are required` (no secret) |
+| `Authorization: All requests need a token.` | `Authorization: All [redacted] need a token.` (no secret) |
 
 ## Development
 
@@ -171,7 +186,7 @@ Examples, each checked against the CLI by `tests/test_prompts.py` (`tests/test_r
 python3 -m unittest discover -s tests -v
 ```
 
-On Windows: `py -3 -m unittest discover -s tests -v`. `tests/test_prompts.py` parses every command line in the prompts and these docs with the CLI's own parser and runs the launcher against emulated Windows PATHs. `tests/test_redaction_cases.py` holds the redaction cases and times the patterns on adversarial input, at a quarter of the 256 KB the CLI reads from a file; set `SKILL_MASTER_FULL_TIMING=1` for the full size, as one CI job does.
+On Windows: `py -3 -m unittest discover -s tests -v`. `tests/test_prompts.py` parses every command line in the prompts and these docs with the CLI's own parser and runs the launcher against emulated Windows PATHs. `tests/test_redaction_cases.py` holds the redaction cases and times the patterns on adversarial input, at a quarter of the 256 KB the CLI reads from a file; set `SKILL_MASTER_FULL_TIMING=1` for the full size, as the Linux CI jobs do.
 
 ```bash
 claude plugin validate . && claude plugin validate ./plugins/skill-master

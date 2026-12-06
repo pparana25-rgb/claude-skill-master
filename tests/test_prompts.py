@@ -409,6 +409,18 @@ class LauncherFileTests(unittest.TestCase):
             'if sh "$L" --state-dir "$S" no-such-command; then exit 1; fi',
         ])
 
+    def test_ci_times_the_redactor_at_full_size_on_linux(self):
+        # The timing test reads SKILL_MASTER_FULL_TIMING; only the matrix rows that set full_timing run it at the
+        # full 256 KiB, so the wiring is pinned here: the rows, the variable and the step that runs the tests.
+        text = read(WORKFLOW)
+        rows = re.findall(r"(?m)^          - \{ (os: [^}]*)\}$", text)
+        self.assertEqual([r for r in rows if 'full_timing: "1"' in r and r.startswith("os: ubuntu")],
+                         [r for r in rows if r.startswith("os: ubuntu")])
+        m = re.search(r"(?ms)^      - name: Unit tests\n(.*?)(?=^      [-#]|\Z)", text)
+        self.assertTrue(m, "no step 'Unit tests' in tests.yml")
+        self.assertIn("SKILL_MASTER_FULL_TIMING: ${{ matrix.full_timing }}", m.group(1))
+        self.assertRegex(m.group(1), r"(?m)^        run: python -m unittest discover -s tests")
+
     def test_ci_pipes_a_here_string_from_windows_powershell(self):
         body, run = self.ci_step("CLI reads a here-string piped from Windows PowerShell")
         self.assertIn("shell: powershell", body)  # Windows PowerShell 5.1; shell: pwsh would be PowerShell 7
