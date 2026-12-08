@@ -1,0 +1,20 @@
+{
+  "skill_name": "backtest-rigor",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "My PANTHER momentum scan backtest on yfinance daily data from 2019-2024 shows a Sharpe of 1.4. I tried a bunch of lookback and threshold settings before landing on this one. Is that good enough to trade?",
+      "expected_output": "Does not accept the bare Sharpe: asks for or estimates the trial count (every setting tried) and computes a deflated Sharpe on per-period returns with skew and non-excess kurtosis (scipy kurtosis fisher=False) and the variance of Sharpe across trials; gives the Sharpe SE (about sqrt(1/years), ~0.45 for 5 years, not sqrt((1+S^2/2)/years)); checks look-ahead (signal shifted, fill at t+1, auto_adjust effects on price-level filters) and survivorship (today's universe, delisted names missing from Yahoo); asks whether the run was pre-registered and whether OOS was untouched; suggests SPA/Reality Check against buy-and-hold; states that 'no edge' is a valid answer."
+    },
+    {
+      "id": 2,
+      "prompt": "I open a 30-DTE SPY put spread every trading day in my backtest, about 1,200 trades. scipy ttest_1samp on the per-trade returns gives p = 0.0003. Can I put that in my writeup?",
+      "expected_output": "Says no: the trades overlap (each shares ~20 trading days with its neighbours), so the i.i.d. t-test overstates significance. Recommends daily book P&L marked to market, non-overlapping subsamples (every h-th entry, all offsets), or Newey-West via statsmodels OLS on a constant with cov_type='HAC', cov_kwds={'maxlags': h-1}; reports effective N alongside 1,200; insists option fills at mid plus a spread fraction, not lastPrice, and that historical chains cannot come from yfinance (forward-collected snapshots or paid data, never today's chain/IV)."
+    },
+    {
+      "id": 3,
+      "prompt": "I want to grid-search 200 combinations of IV-rank, volume and RSI filters for my PANTHER options scanner and pick the best one, then walk-forward it. Help me set this up so the result is believable.",
+      "expected_output": "Starts with a pre-registration file (mechanism, falsifier, universe rule, data snapshot with checksums, primary metric, decision rule such as DSR >= 0.95 and SPA consistent p < 0.05, trial budget of 200+, fixed IS/WF/OOS dates) frozen by a commit plus annotated tag prereg/<slug>; walk-forward that re-runs the full selection inside each fold, with non-overlapping test windows and purge/embargo of at least the holding period; reports every fold and parameter drift and prefers a plateau to the argmax; computes PBO via CSCV over the 200 configs, deflated Sharpe with N=200, and arch.bootstrap SPA/StepM on negated returns; includes truncation and future-corruption pytest tests; OOS used once."
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "skill_name": "options-analytics",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "PANTHER's scanner shows IVs that look wrong on AAPL weeklies and 0DTE SPY options. Right now I take impliedVolatility straight from yfinance's option_chain and compute T as (expiry - today).days / 365. Rewrite the IV step properly in Python.",
+      "expected_output": "Computes T in years from a timezone-aware as-of time to 16:00 ET on expiry including the intraday fraction (so 0DTE is not zero); recomputes IV from the bid/ask mid with scipy brentq on about [1e-4, 5] after checking no-arbitrage bounds; returns NaN with a reason code (no bid, crossed, below intrinsic, above upper bound) instead of clamping; uses a binomial (CRR) American pricer for AAPL/SPY rather than plain BSM; filters quotes (bid>0, ask>0, spread/mid cap, open interest or volume, stale lastTradeDate); takes r from ^IRX/100 labelled as an approximation and raises on missing inputs instead of defaulting to 30% IV or 5%."
+    },
+    {
+      "id": 2,
+      "prompt": "Add IV rank and IV percentile to the PANTHER watchlist for SPY, QQQ and a few single stocks. yfinance doesn't give IV history, so what should I store and how do I compute it?",
+      "expected_output": "Stores a daily 30-day constant-maturity ATM-forward IV per ticker in PANTHER's own store, interpolating total variance (sigma^2*T) between the two bracketing expiries without extrapolating; defines IVR = (IV - min)/(max - min) and IVP = share of the prior 252 sessions with IV below today's; reports the window and sample size and refuses below a minimum number of observations; mentions ^VIX/^VXN/^RVX as labelled stand-ins for indices; never silently substitutes realised volatility; keeps computation pure and testable with stored fixtures."
+    },
+    {
+      "id": 3,
+      "prompt": "I'm pre-registering a skew strategy test in PANTHER. Write the pytest suite for my Black-Scholes and binomial pricer and the 25-delta risk reversal code before I run the walk-forward backtest.",
+      "expected_output": "Includes the Hull golden values (S=42, K=40, r=0.10, sigma=0.20, T=0.5: call 4.76, put 0.81); put-call parity for European options; Greeks against central finite differences with stated units (vega per vol point, theta per calendar day, rho per 1%); IV round-trip; CRR European converging to BSM and early-exercise premium >= 0 and 0 for no-dividend calls; hypothesis property tests for monotonicity in sigma and T; defines RR25 as put IV minus call IV using deltas from recomputed IVs and ATM as at-the-money-forward; uses fixed as-of dates and saved chain fixtures with no network; logs snapshot id and parameters per run."
+    }
+  ]
+}
